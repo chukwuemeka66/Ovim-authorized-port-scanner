@@ -19,6 +19,7 @@ Gemfile.lock
 
 # Compiled binaries and build artifacts
 *.exe
+*.exe~
 *.out
 *.coverprofile
 
@@ -30,7 +31,7 @@ security_events.log
 .env
 
 # CCTV alert snapshots
-cctv-monitor/alerts/
+alerts/
 
 # Python cache and bytecode
 __pycache__/
