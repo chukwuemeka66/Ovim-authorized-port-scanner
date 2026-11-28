@@ -321,6 +321,7 @@ func main() {
 	log.Printf("Monitoring camera %s (RTSP: %s) | Laptop UI: http://localhost%s",
 		cfg.IP, cfg.RTSPURL, cfg.Listen)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
 		log.Fatalf("Server error: %v", err)
 	}
 }
