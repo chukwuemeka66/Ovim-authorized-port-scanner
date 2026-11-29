@@ -1,0 +1,33 @@
+services:
+  mockcam:
+    build:
+      context: ./mockcam
+    networks:
+      - cctv-net
+
+  cctv-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      - mockcam
+    ports:
+      - "8080:8080"
+    environment:
+      - CAM_IP=mockcam
+      - CAM_MJPEG_URL=http://mockcam:8080/mjpeg
+      - WEB_ADDR=:8080
+    volumes:
+      - ./alerts:/app/alerts
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/status || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      - cctv-net
+
+networks:
+  cctv-net:
+    driver: bridge

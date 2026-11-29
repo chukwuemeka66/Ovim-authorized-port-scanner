@@ -76,8 +76,8 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mjpeg", mjpegHandler)
 
-	const addr = "127.0.0.1:8080"
-	log.Printf("Mock CCTV MJPEG stream running at http://%s/mjpeg", addr)
+	const addr = ":8080"
+	log.Printf("Mock CCTV MJPEG stream listening on %s", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("Mock camera server error: %v", err)
 	}
