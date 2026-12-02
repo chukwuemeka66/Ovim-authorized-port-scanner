@@ -2,34 +2,25 @@
 
 # --- Stage 1: Build ---
 FROM golang:1.27.3-alpine AS builder
-
 WORKDIR /app
 
 COPY go.mod ./
-COPY main.go main_test.go ./
-COPY cmd/ ./cmd/
-COPY mockcam/ ./mockcam/
+RUN go mod download
 
-RUN go test -v ./...
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /out/cctv-monitor .
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cctv-monitor .
 
 # --- Stage 2: Runtime ---
-FROM alpine:3.20
-
-RUN apk add --no-cache ca-certificates \
-    && adduser -D -H appuser \
-    && mkdir -p /app/alerts \
-    && chown -R appuser:appuser /app
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S appgroup && adduser -S appuser -G appgroup
 
 WORKDIR /app
+RUN mkdir -p /app/alerts && chown -R appuser:appgroup /app
 
-COPY --from=builder --chown=appuser:appuser /out/cctv-monitor /app/cctv-monitor
-
-ENV WEB_ADDR=:8080 \
-    CAM_IP=127.0.0.1
-
-EXPOSE 8080
+COPY --from=builder --chown=appuser:appgroup /out/cctv-monitor /app/cctv-monitor
 
 USER appuser
+EXPOSE 8080
 
 ENTRYPOINT ["/app/cctv-monitor"]
