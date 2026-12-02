@@ -1,33 +1,17 @@
 services:
-  mockcam:
-    build:
-      context: ./mockcam
-    networks:
-      - cctv-net
-
   cctv-monitor:
     build:
       context: .
       dockerfile: Dockerfile
-    depends_on:
-      - mockcam
+    container_name: cctv-monitor
+    restart: unless-stopped
     ports:
       - "8080:8080"
     environment:
-      - CAM_IP=mockcam
-      - CAM_MJPEG_URL=http://mockcam:8080/mjpeg
-      - WEB_ADDR=:8080
+      # Replace 127.0.0.1 with your host/camera IP or a compose service name (e.g., mockcam)
+      CAM_IP: "192.168.1.50"
+      CAM_MJPEG_URL: "http://192.168.1.50:9080/mjpeg"
+      CAM_RTSP_URL: "rtsp://192.168.1.50:554/stream1"
+      WEB_ADDR: ":8080"
     volumes:
       - ./alerts:/app/alerts
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/status || exit 1"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
-    networks:
-      - cctv-net
-
-networks:
-  cctv-net:
-    driver: bridge
