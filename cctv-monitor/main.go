@@ -146,7 +146,6 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 			alertNum = m.alertCount
 			shouldSave = true
 			filename := filepath.Join("alerts", fmt.Sprintf("intrusion_%s.jpg", alertTS.Format("20060102_150405")))
-			m.lastAlertFile = filename
 			log.Printf("[INTRUSION ALERT #%d] Camera %s | Motion: %.2f%% | Snapshot: %s",
 				alertNum, m.cfg.IP, changeRatio*100, filename)
 		}
@@ -158,7 +157,10 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 	m.mu.Unlock()
 
 	if shouldSave {
-		m.saveSnapshot(jpegBytes, alertTS)
+		savedPath := m.saveSnapshot(jpegBytes, alertTS)
+		m.mu.Lock()
+		m.lastAlertFile = savedPath
+		m.mu.Unlock()
 	}
 }
 
