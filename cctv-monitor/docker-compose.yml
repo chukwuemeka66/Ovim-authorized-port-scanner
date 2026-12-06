@@ -1,4 +1,13 @@
 services:
+  mockcam:
+    build:
+      context: ./mockcam
+      dockerfile: Dockerfile
+    container_name: mock-cctv-camera
+    restart: unless-stopped
+    ports:
+      - "9000:8080"
+
   cctv-monitor:
     build:
       context: .
@@ -9,11 +18,12 @@ services:
       - .env
     environment:
       - WEB_ADDR=:8080
-      # Override CAM_IP in your .env file with your camera's LAN IP
-      # (or use host.docker.internal if mockcam is running on Windows)
+      - CAM_IP=mockcam
+      - CAM_MJPEG_URL=http://mockcam:8080/mjpeg
+      - CAM_RTSP_URL=rtsp://mockcam:554/stream1
     ports:
       - "8080:8080"
     volumes:
       - ./alerts:/app/alerts
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    depends_on:
+      - mockcam
