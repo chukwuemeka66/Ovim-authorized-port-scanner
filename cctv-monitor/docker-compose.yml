@@ -1,29 +1,11 @@
 services:
-  mockcam:
-    build:
-      context: ./mockcam
-      dockerfile: Dockerfile
-    container_name: mock-cctv-camera
-    restart: unless-stopped
-    ports:
-      - "9000:8080"
-
   cctv-monitor:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     container_name: cctv-monitor
-    restart: unless-stopped
     env_file:
       - .env
-    environment:
-      - WEB_ADDR=:8080
-      - CAM_IP=mockcam
-      - CAM_MJPEG_URL=http://mockcam:8080/mjpeg
-      - CAM_RTSP_URL=rtsp://mockcam:554/stream1
     ports:
       - "8080:8080"
     volumes:
       - ./alerts:/app/alerts
-    depends_on:
-      - mockcam
+    restart: unless-stopped
