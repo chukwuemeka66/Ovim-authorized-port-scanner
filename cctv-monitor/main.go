@@ -8,10 +8,13 @@ import (
 	"log"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -59,6 +62,35 @@ func loadConfig() CameraConfig {
 		RTSPURL:  rtsp,
 		Listen:   listen,
 	}
+}
+
+func validateConfig(cfg CameraConfig) error {
+	mjpegURL, err := url.ParseRequestURI(cfg.MJPEGURL)
+	if err != nil || mjpegURL.Scheme == "" || mjpegURL.Host == "" {
+		return fmt.Errorf("invalid CAM_MJPEG_URL %q", cfg.MJPEGURL)
+	}
+	if mjpegURL.Scheme != "http" && mjpegURL.Scheme != "https" {
+		return fmt.Errorf("CAM_MJPEG_URL must use http or https: %q", cfg.MJPEGURL)
+	}
+
+	rtspURL, err := url.ParseRequestURI(cfg.RTSPURL)
+	if err != nil || rtspURL.Scheme == "" || rtspURL.Host == "" {
+		return fmt.Errorf("invalid CAM_RTSP_URL %q", cfg.RTSPURL)
+	}
+	if rtspURL.Scheme != "rtsp" {
+		return fmt.Errorf("CAM_RTSP_URL must use rtsp: %q", cfg.RTSPURL)
+	}
+
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("invalid WEB_ADDR %q: must be in host:port or :port form", cfg.Listen)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("invalid WEB_ADDR %q: port must be between 1 and 65535", cfg.Listen)
+	}
+
+	return nil
 }
 
 func loadEnvFile(path string) error {
@@ -257,11 +289,16 @@ func (m *Monitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	lastAlertStr := "Never"
+	if !m.lastAlert.IsZero() {
+		lastAlertStr = m.lastAlert.Format(time.RFC3339)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintf(w, `{"camera_ip":%q,"alert_count":%d,"last_alert_time":%q,"last_snapshot":%q}`,
 		m.cfg.IP,
 		m.alertCount,
-		m.lastAlert.Format(time.RFC3339),
+		lastAlertStr,
 		m.lastAlertFile,
 	)
 }
@@ -294,6 +331,9 @@ func main() {
 	}
 
 	cfg := loadConfig()
+	if err := validateConfig(cfg); err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
 	mon := &Monitor{cfg: cfg}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

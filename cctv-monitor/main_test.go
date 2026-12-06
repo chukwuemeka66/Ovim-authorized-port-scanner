@@ -63,6 +63,51 @@ func TestLoadConfigOverrides(t *testing.T) {
 	}
 }
 
+func TestValidateConfigAcceptsValidValues(t *testing.T) {
+	cfg := CameraConfig{
+		IP:       "192.168.1.50",
+		MJPEGURL: "http://192.168.1.50:9080/mjpeg",
+		RTSPURL:  "rtsp://192.168.1.50:554/stream1",
+		Listen:   ":8080",
+	}
+
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+}
+
+func TestValidateConfigRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  CameraConfig
+	}{
+		{
+			name: "mjpeg scheme",
+			cfg:  CameraConfig{MJPEGURL: "ftp://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080"},
+		},
+		{
+			name: "rtsp scheme",
+			cfg:  CameraConfig{MJPEGURL: "http://camera/mjpeg", RTSPURL: "http://camera/stream", Listen: ":8080"},
+		},
+		{
+			name: "listen address",
+			cfg:  CameraConfig{MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: "8080"},
+		},
+		{
+			name: "listen port",
+			cfg:  CameraConfig{MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":70000"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateConfig(tt.cfg); err == nil {
+				t.Fatal("expected invalid config error")
+			}
+		})
+	}
+}
+
 func TestLoadEnvFileMissingReturnsNil(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), ".env")
 	if err := loadEnvFile(missingPath); err != nil {
@@ -139,5 +184,24 @@ func TestHandleSnapshotReturnsCopyOfLatestFrame(t *testing.T) {
 	}
 	if !bytes.Equal(recorder.Body.Bytes(), frame) {
 		t.Fatalf("unexpected snapshot body: %v", recorder.Body.Bytes())
+	}
+}
+
+func TestHandleStatusBeforeFirstAlert(t *testing.T) {
+	monitor := &Monitor{cfg: CameraConfig{IP: "192.168.1.50"}}
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	recorder := httptest.NewRecorder()
+
+	monitor.handleStatus(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, recorder.Code)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("expected Content-Type application/json, got %q", got)
+	}
+	body := recorder.Body.String()
+	if !bytes.Contains(recorder.Body.Bytes(), []byte(`"last_alert_time":"Never"`)) {
+		t.Fatalf("expected Never for last alert before first alert, got %s", body)
 	}
 }
