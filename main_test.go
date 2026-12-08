@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -245,5 +249,335 @@ func TestForwardSecurityEventToDestinations(t *testing.T) {
 	}
 	if xdrEvent != event {
 		t.Errorf("XDR event = %+v, want %+v", xdrEvent, event)
+	}
+}
+
+func TestSendLogUsesThreeSecondBackoffAndAtMostThreeAttempts(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	var delays []time.Duration
+	resp, err := sendLogWithRetry(server.URL, "", server.Client(), []byte(`{}`), func(delay time.Duration) {
+		delays = append(delays, delay)
+	})
+	if err != nil {
+		t.Fatalf("sendLogWithRetry() error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	if attempts != 3 {
+		t.Errorf("request attempts = %d, want 3", attempts)
+	}
+	wantDelays := []time.Duration{3 * time.Second, 6 * time.Second}
+	if len(delays) != len(wantDelays) {
+		t.Fatalf("retry delays = %v, want %v", delays, wantDelays)
+	}
+	for i := range wantDelays {
+		if delays[i] != wantDelays[i] {
+			t.Errorf("retry delay %d = %v, want %v", i+1, delays[i], wantDelays[i])
+		}
+	}
+}
+
+func TestMainSubprocessModes(t *testing.T) {
+	binary := buildMainBinary(t)
+
+	t.Run("mutually exclusive integrations fail", func(t *testing.T) {
+		_, err := runMainBinary(binary, t.TempDir(), nil, "-xbow-findings", "-nodezero-findings")
+		assertSubprocessFails(t, err)
+	})
+
+	t.Run("incomplete carve flags fail", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-carve-image", "image.raw"},
+			{"-carve-output", "recovered"},
+		} {
+			_, err := runMainBinary(binary, t.TempDir(), nil, args...)
+			assertSubprocessFails(t, err)
+		}
+	})
+
+	t.Run("default HEC token is sent", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Splunk YOUR_SPLUNK_HEC_TOKEN" {
+				t.Errorf("Authorization = %q, want default placeholder token", got)
+			}
+			if got := r.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			var payload hecEvent
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode HEC payload: %v", err)
+			}
+			if payload.Host != "local-scanner-node" || payload.Sourcetype != "ovimscannerjson" ||
+				payload.Event.EventType != "SECURITY_SCAN_EVENT" || payload.Event.Status != "SUCCESS" {
+				t.Errorf("HEC event = %+v, unexpected envelope", payload)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		output, err := runMainBinary(binary, t.TempDir(), map[string]string{
+			"SPLUNK_HEC_URL": server.URL,
+		})
+		if err != nil {
+			t.Fatalf("default HEC command failed: %v\n%s", err, output)
+		}
+	})
+
+	t.Run("XBOW environment configuration reaches mock API", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/assets/test-asset/findings" {
+				t.Errorf("request = %s %s, unexpected XBOW endpoint", r.Method, r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer xbow-test-key" {
+				t.Errorf("Authorization = %q, want configured XBOW key", got)
+			}
+			_, _ = w.Write([]byte(`[{"id":"finding-1","severity":"High","name":"Mock finding"}]`))
+		}))
+		defer server.Close()
+
+		workDir := t.TempDir()
+		output, err := runMainBinary(binary, workDir, map[string]string{
+			"XBOW_API_URL":  server.URL + "/api/v1",
+			"XBOW_API_KEY":  "xbow-test-key",
+			"XBOW_ASSET_ID": "test-asset",
+		}, "-xbow-findings")
+		if err != nil {
+			t.Fatalf("XBOW command failed: %v\n%s", err, output)
+		}
+		logData, err := os.ReadFile(filepath.Join(workDir, "security_events.log"))
+		if err != nil {
+			t.Fatalf("read XBOW JSONL output: %v", err)
+		}
+		if !strings.Contains(string(logData), `"event_id":"finding-1"`) {
+			t.Errorf("XBOW output does not contain mocked finding: %s", logData)
+		}
+	})
+
+	t.Run("NodeZero environment configuration reaches mock API", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth":
+				var request AuthRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode NodeZero auth request: %v", err)
+				}
+				if request.Key != "nodezero-test-key" {
+					t.Errorf("NodeZero key = %q, want configured key", request.Key)
+				}
+				_, _ = w.Write([]byte(`{"token":"mock-nodezero-token"}`))
+			case "/graphql":
+				if got := r.Header.Get("Authorization"); got != "Bearer mock-nodezero-token" {
+					t.Errorf("Authorization = %q, want mock NodeZero token", got)
+				}
+				_, _ = w.Write([]byte(`{"data":{"attackPaths":[{"id":"path-1","severity":"High","attackPathTitle":"Mock path","ipAddress":"192.0.2.10","hostName":"example.test"}]}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		workDir := t.TempDir()
+		output, err := runMainBinary(binary, workDir, map[string]string{
+			"H3_API_KEY":     "nodezero-test-key",
+			"H3_AUTH_URL":    server.URL + "/auth",
+			"H3_GRAPHQL_URL": server.URL + "/graphql",
+		}, "-nodezero-findings")
+		if err != nil {
+			t.Fatalf("NodeZero command failed: %v\n%s", err, output)
+		}
+		logData, err := os.ReadFile(filepath.Join(workDir, "security_events.log"))
+		if err != nil {
+			t.Fatalf("read NodeZero JSONL output: %v", err)
+		}
+		if !strings.Contains(string(logData), `"event_id":"path-1"`) {
+			t.Errorf("NodeZero output does not contain mocked attack path: %s", logData)
+		}
+	})
+
+	t.Run("carve mode ships recovery metadata to Splunk", func(t *testing.T) {
+		var received RecoveryEvent
+		splunkServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/services/collector" {
+				t.Errorf("Splunk path = %q, want /services/collector", r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Splunk carve-test-token" {
+				t.Errorf("Splunk Authorization = %q, want configured HEC token", got)
+			}
+			var payload SplunkHECPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode Splunk recovery payload: %v", err)
+			}
+			if err := json.Unmarshal(payload.Event, &received); err != nil {
+				t.Errorf("decode recovery event: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer splunkServer.Close()
+
+		imageDir := t.TempDir()
+		imagePath := filepath.Join(imageDir, "image.raw")
+		imageData := append([]byte("prefix"), []byte{0x7F, 0x45, 0x4C, 0x46}...)
+		imageData = append(imageData, []byte("recovery-data-that-is-capped")...)
+		if err := os.WriteFile(imagePath, imageData, 0600); err != nil {
+			t.Fatalf("write image fixture: %v", err)
+		}
+		outputDir := filepath.Join(t.TempDir(), "recovered")
+
+		output, err := runMainBinary(binary, t.TempDir(), map[string]string{
+			"SPLUNK_HEC_URL":   splunkServer.URL,
+			"SPLUNK_HEC_TOKEN": "carve-test-token",
+		}, "-carve-image", imagePath, "-carve-output", outputDir, "-carve-elf-max-bytes", "8")
+		if err != nil {
+			t.Fatalf("carve command failed: %v\n%s", err, output)
+		}
+		if received.FileType != "elf" || received.FileSizeBytes != 8 || received.OffsetStart != 6 {
+			t.Errorf("recovery event = %+v, want 8-byte ELF at offset 6", received)
+		}
+		carvedFiles, err := filepath.Glob(filepath.Join(outputDir, "recovered_elf_*.elf"))
+		if err != nil {
+			t.Fatalf("find carved output: %v", err)
+		}
+		if len(carvedFiles) != 1 {
+			t.Fatalf("carved files = %v, want one recovered ELF", carvedFiles)
+		}
+		carvedData, err := os.ReadFile(carvedFiles[0])
+		if err != nil {
+			t.Fatalf("read carved output: %v", err)
+		}
+		if len(carvedData) != 8 {
+			t.Errorf("carved file size = %d, want 8", len(carvedData))
+		}
+	})
+
+	t.Run("detailed NodeZero mode ships to Splunk and XDR", func(t *testing.T) {
+		nodeZeroServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth":
+				_, _ = w.Write([]byte(`{"token":"mock-nodezero-token"}`))
+			case "/graphql":
+				if got := r.Header.Get("Authorization"); got != "Bearer mock-nodezero-token" {
+					t.Errorf("NodeZero Authorization = %q, want bearer token", got)
+				}
+				_, _ = w.Write([]byte(`{"data":{"attackPaths":[{"id":"detailed-path","severity":"High","attackPathTitle":"Mock detailed path","ipAddress":"192.0.2.20","hostName":"example.test","timestamp":"2026-12-08T12:00:00Z"}]}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer nodeZeroServer.Close()
+
+		var receivedSplunkPath DetailedAttackPath
+		splunkServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload struct {
+				Event DetailedAttackPath `json:"event"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode NodeZero Splunk payload: %v", err)
+			}
+			receivedSplunkPath = payload.Event
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer splunkServer.Close()
+
+		var receivedXDR SecurityEvent
+		xdrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Bearer xdr-test-key" {
+				t.Errorf("XDR Authorization = %q, want bearer token", got)
+			}
+			if err := json.NewDecoder(r.Body).Decode(&receivedXDR); err != nil {
+				t.Errorf("decode NodeZero XDR event: %v", err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer xdrServer.Close()
+
+		output, err := runMainBinary(binary, t.TempDir(), map[string]string{
+			"H3_API_KEY":       "nodezero-test-key",
+			"H3_AUTH_URL":      nodeZeroServer.URL + "/auth",
+			"H3_GRAPHQL_URL":   nodeZeroServer.URL + "/graphql",
+			"SPLUNK_HEC_URL":   splunkServer.URL,
+			"SPLUNK_HEC_TOKEN": "splunk-test-token",
+			"XDR_ENDPOINT_URL": xdrServer.URL,
+			"XDR_API_KEY":      "xdr-test-key",
+		}, "-nodezero-to-splunk")
+		if err != nil {
+			t.Fatalf("detailed NodeZero command failed: %v\n%s", err, output)
+		}
+		if receivedSplunkPath.ID != "detailed-path" ||
+			receivedSplunkPath.Timestamp != "2026-12-08T12:00:00Z" {
+			t.Errorf("Splunk attack path = %+v, unexpected response data", receivedSplunkPath)
+		}
+		if receivedXDR.EventType != "NODEZERO_ATTACK_PATH" ||
+			receivedXDR.EventID != "detailed-path" ||
+			receivedXDR.Timestamp != "2026-12-08T12:00:00Z" {
+			t.Errorf("XDR event = %+v, unexpected NodeZero event", receivedXDR)
+		}
+	})
+}
+
+func buildMainBinary(t *testing.T) string {
+	t.Helper()
+
+	workDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get package working directory: %v", err)
+	}
+	binary := filepath.Join(t.TempDir(), "authorized-port-scanner.exe")
+	cmd := exec.Command("go", "build", "-o", binary, ".")
+	cmd.Dir = workDir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI binary: %v\n%s", err, output)
+	}
+	return binary
+}
+
+func runMainBinary(binary, workDir string, overrides map[string]string, args ...string) ([]byte, error) {
+	cmd := exec.Command(binary, args...)
+	cmd.Dir = workDir
+	cmd.Env = mainTestEnvironment(overrides)
+	return cmd.CombinedOutput()
+}
+
+func mainTestEnvironment(overrides map[string]string) []string {
+	cleared := map[string]struct{}{
+		"PORT_SCAN_TARGET": {}, "START_PORT": {}, "END_PORT": {}, "WORKER_COUNT": {},
+		"SPLUNK_HEC_URL": {}, "SPLUNK_HEC_TOKEN": {},
+		"XBOW_API_URL": {}, "XBOW_API_KEY": {}, "XBOW_ASSET_ID": {},
+		"H3_API_KEY": {}, "H3_AUTH_URL": {}, "H3_GRAPHQL_URL": {},
+		"XDR_ENDPOINT_URL": {}, "XDR_API_KEY": {},
+	}
+	for key := range overrides {
+		cleared[strings.ToUpper(key)] = struct{}{}
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, ok := cleared[strings.ToUpper(key)]; !ok {
+			env = append(env, entry)
+		}
+	}
+	for key, value := range overrides {
+		env = append(env, key+"="+value)
+	}
+	return env
+}
+
+func assertSubprocessFails(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("command succeeded, want non-zero exit status")
+	}
+	if _, ok := err.(*exec.ExitError); !ok {
+		t.Fatalf("command error = %v, want process exit error", err)
 	}
 }

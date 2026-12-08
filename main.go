@@ -33,6 +33,10 @@ type hecEvent struct {
 
 // sendLog transmits a JSON payload to the Splunk HEC endpoint with retry logic and token auth.
 func sendLog(target, token string, client *http.Client, payload []byte) (*http.Response, error) {
+	return sendLogWithRetry(target, token, client, payload, time.Sleep)
+}
+
+func sendLogWithRetry(target, token string, client *http.Client, payload []byte, sleep func(time.Duration)) (*http.Response, error) {
 	var lastErr error
 
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -58,8 +62,11 @@ func sendLog(target, token string, client *http.Client, payload []byte) (*http.R
 			lastErr = err
 		}
 
-		fmt.Printf("[!] Attempt %d failed. Retrying in %d seconds...\n", attempt, attempt*2)
-		time.Sleep(time.Duration(attempt*2) * time.Second)
+		if attempt < 3 {
+			delay := time.Duration(attempt*3) * time.Second
+			fmt.Printf("[!] Attempt %d failed. Retrying in %s...\n", attempt, delay)
+			sleep(delay)
+		}
 	}
 
 	return nil, lastErr
