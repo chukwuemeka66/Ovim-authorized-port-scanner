@@ -87,6 +87,10 @@ Set these variables to ship NodeZero attack-path metadata to Splunk:
 | `SPLUNK_HEC_TOKEN` | Token created in Splunk Web under **Settings > Data Inputs > HTTP Event Collector** |
 
 Keep the HEC token private and do not commit it to the repository.
+The default event flow, NodeZero-to-Splunk mode, and carving mode require a
+configured real token; empty, whitespace-only, and placeholder tokens are
+rejected. Splunk URLs must use HTTPS, except HTTP URLs on loopback for local
+testing. The example token below is a placeholder and must be replaced.
 
 For other PowerShell workflows, set the HEC URL and token in the current session.
 Replace the example host and token with your Splunk instance and HEC token:

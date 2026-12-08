@@ -9,9 +9,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 )
 
 type SecurityEvent struct {
@@ -37,6 +40,17 @@ func sendLog(target, token string, client *http.Client, payload []byte) (*http.R
 }
 
 func sendLogWithRetry(target, token string, client *http.Client, payload []byte, sleep func(time.Duration)) (*http.Response, error) {
+	if err := validateSplunkHECURL(target); err != nil {
+		return nil, err
+	}
+	if token != "" {
+		var err error
+		token, err = normalizedHECToken(token)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var lastErr error
 
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -97,11 +111,46 @@ func sendSecurityEventToSplunkHEC(splunkURL, hecToken string, event SecurityEven
 	return sendLog(splunkURL, hecToken, client, payload)
 }
 
-func envOrDefault(name, fallback string) string {
-	if value := os.Getenv(name); value != "" {
-		return value
+func normalizedHECToken(token string) (string, error) {
+	token = strings.TrimSpace(token)
+	lowerToken := strings.ToLower(token)
+	if token == "" {
+		return "", fmt.Errorf("Splunk HEC token is required")
 	}
-	return fallback
+	if strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		return "", fmt.Errorf("Splunk HEC token must not contain whitespace")
+	}
+	if lowerToken == "your_splunk_hec_token" ||
+		strings.Contains(lowerToken, "placeholder") ||
+		strings.HasPrefix(lowerToken, "your-") ||
+		strings.Contains(lowerToken, "replace-with-your") {
+		return "", fmt.Errorf("Splunk HEC token must not be a placeholder")
+	}
+	return token, nil
+}
+
+func validateSplunkHECURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return fmt.Errorf("invalid Splunk HEC URL")
+	}
+	if _, err := url.ParseRequestURI(rawURL); err != nil {
+		return fmt.Errorf("invalid Splunk HEC URL")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := parsed.Hostname()
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("Splunk HEC URL must use HTTPS (HTTP is allowed only for loopback tests)")
 }
 
 type portScanConfig struct {
@@ -112,7 +161,11 @@ type portScanConfig struct {
 }
 
 func portScanConfigFromEnv() (portScanConfig, bool, error) {
-	target := os.Getenv("PORT_SCAN_TARGET")
+	return portScanConfigFromEnvLookup(os.Getenv)
+}
+
+func portScanConfigFromEnvLookup(getenv func(string) string) (portScanConfig, bool, error) {
+	target := getenv("PORT_SCAN_TARGET")
 	if target == "" {
 		return portScanConfig{}, false, nil
 	}
@@ -122,7 +175,7 @@ func portScanConfigFromEnv() (portScanConfig, bool, error) {
 	}
 
 	parseInt := func(name string) (int, error) {
-		value, err := strconv.Atoi(os.Getenv(name))
+		value, err := strconv.Atoi(getenv(name))
 		if err != nil {
 			return 0, fmt.Errorf("%s must be an integer: %w", name, err)
 		}
@@ -154,6 +207,120 @@ func portScanConfigFromEnv() (portScanConfig, bool, error) {
 		endPort:     endPort,
 		workerCount: workerCount,
 	}, true, nil
+}
+
+type appConfig struct {
+	target           string
+	hecToken         string
+	xbowFindings     bool
+	xbowAssetID      string
+	nodeZeroFindings bool
+	nodeZeroToSplunk bool
+	trackingServer   bool
+	carveImage       string
+	carveOutput      string
+	carveELFMaxBytes int64
+	carveSelected    bool
+	scanConfig       portScanConfig
+	scanSelected     bool
+}
+
+func loadConfig(args []string, getenv func(string) string) (appConfig, error) {
+	if getenv == nil {
+		return appConfig{}, fmt.Errorf("environment lookup is required")
+	}
+
+	flags := flag.NewFlagSet("authorized-port-scanner", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	target := flags.String("target", envOrDefaultFrom(getenv, "SPLUNK_HEC_URL", "https://localhost:8088/services/collector"), "Splunk HEC event endpoint")
+	hecToken := flags.String("token", getenv("SPLUNK_HEC_TOKEN"), "Splunk HEC Authorization Token")
+	xbowFindings := flags.Bool("xbow-findings", false, "Fetch and log XBOW findings (requires XBOW_API_KEY and XBOW_ASSET_ID)")
+	xbowAssetID := flags.String("xbow-asset-id", getenv("XBOW_ASSET_ID"), "XBOW asset ID (defaults to XBOW_ASSET_ID)")
+	nodeZeroFindings := flags.Bool("nodezero-findings", false, "Fetch and log NodeZero attack paths (requires H3_API_KEY)")
+	nodeZeroToSplunk := flags.Bool("nodezero-to-splunk", false, "Fetch NodeZero attack-path metadata and send it to Splunk HEC")
+	trackingServer := flags.Bool("tracking-server", false, "Start a loopback-only tracking endpoint at 127.0.0.1:8080/track")
+	carveImage := flags.String("carve-image", "", "Scan a regular image file for recoverable files")
+	carveOutput := flags.String("carve-output", "", "Output directory for recovered files (must differ from image directory)")
+	carveELFMaxBytes := flags.Int64("carve-elf-max-bytes", defaultMaxELFSize, "Maximum bytes to carve per ELF file")
+	if err := flags.Parse(args); err != nil {
+		return appConfig{}, err
+	}
+
+	config := appConfig{
+		target:           *target,
+		hecToken:         *hecToken,
+		xbowFindings:     *xbowFindings,
+		xbowAssetID:      *xbowAssetID,
+		nodeZeroFindings: *nodeZeroFindings,
+		nodeZeroToSplunk: *nodeZeroToSplunk,
+		trackingServer:   *trackingServer,
+		carveImage:       *carveImage,
+		carveOutput:      *carveOutput,
+		carveELFMaxBytes: *carveELFMaxBytes,
+		carveSelected:    *carveImage != "" || *carveOutput != "",
+	}
+	if config.carveSelected && (config.carveImage == "" || config.carveOutput == "") {
+		return appConfig{}, fmt.Errorf("-carve-image and -carve-output must be provided together")
+	}
+
+	scanConfig, scanSelected, err := portScanConfigFromEnvLookup(getenv)
+	if err != nil {
+		return appConfig{}, fmt.Errorf("invalid port scan configuration: %w", err)
+	}
+	config.scanConfig = scanConfig
+	config.scanSelected = scanSelected
+
+	selectedModes := 0
+	for _, selected := range []bool{
+		config.xbowFindings,
+		config.nodeZeroFindings,
+		config.nodeZeroToSplunk,
+		config.trackingServer,
+		config.carveSelected,
+		config.scanSelected,
+	} {
+		if selected {
+			selectedModes++
+		}
+	}
+	if selectedModes > 1 {
+		return appConfig{}, fmt.Errorf("choose only one security findings integration per run")
+	}
+
+	if config.nodeZeroToSplunk || config.carveSelected {
+		if err := validateHECConfig(getenv("SPLUNK_HEC_URL"), getenv("SPLUNK_HEC_TOKEN")); err != nil {
+			return appConfig{}, err
+		}
+	}
+	usesDefaultHEC := !config.xbowFindings && !config.nodeZeroFindings &&
+		!config.nodeZeroToSplunk && !config.trackingServer && !config.carveSelected && !config.scanSelected
+	if usesDefaultHEC {
+		if err := validateSplunkHECURL(config.target); err != nil {
+			return appConfig{}, err
+		}
+		config.hecToken, err = normalizedHECToken(config.hecToken)
+		if err != nil {
+			return appConfig{}, fmt.Errorf("SPLUNK_HEC_TOKEN: %w", err)
+		}
+	}
+	return config, nil
+}
+
+func envOrDefaultFrom(getenv func(string) string, name, fallback string) string {
+	if value := getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func validateHECConfig(rawURL, token string) error {
+	if err := validateSplunkHECURL(rawURL); err != nil {
+		return fmt.Errorf("SPLUNK_HEC_URL: %w", err)
+	}
+	if _, err := normalizedHECToken(token); err != nil {
+		return fmt.Errorf("SPLUNK_HEC_TOKEN: %w", err)
+	}
+	return nil
 }
 
 func forwardSecurityEventToDestinations(splunkURL, hecToken string, event SecurityEvent) (*http.Response, error) {
@@ -191,51 +358,28 @@ func shipNodeZeroAttackPathsToDestinations(paths []DetailedAttackPath) error {
 }
 
 func main() {
-	// 1. Define command-line flags for dynamic configuration
-	targetFlag := flag.String("target", envOrDefault("SPLUNK_HEC_URL", "https://localhost:8088/services/collector"), "Splunk HEC event endpoint")
-	hecTokenFlag := flag.String("token", envOrDefault("SPLUNK_HEC_TOKEN", "YOUR_SPLUNK_HEC_TOKEN"), "Splunk HEC Authorization Token")
-	xbowFindingsFlag := flag.Bool("xbow-findings", false, "Fetch and log XBOW findings (requires XBOW_API_KEY and XBOW_ASSET_ID)")
-	xbowAssetIDFlag := flag.String("xbow-asset-id", os.Getenv("XBOW_ASSET_ID"), "XBOW asset ID (defaults to XBOW_ASSET_ID)")
-	nodeZeroPathsFlag := flag.Bool("nodezero-findings", false, "Fetch and log NodeZero attack paths (requires H3_API_KEY)")
-	nodeZeroToSplunkFlag := flag.Bool("nodezero-to-splunk", false, "Fetch NodeZero attack-path metadata and send it to Splunk HEC")
-	trackingServerFlag := flag.Bool("tracking-server", false, "Start a loopback-only tracking endpoint at 127.0.0.1:8080/track")
-	carveImageFlag := flag.String("carve-image", "", "Scan a regular image file for recoverable files")
-	carveOutputFlag := flag.String("carve-output", "", "Output directory for recovered files (must differ from image directory)")
-	carveELFMaxBytesFlag := flag.Int64("carve-elf-max-bytes", defaultMaxELFSize, "Maximum bytes to carve per ELF file")
-	flag.Parse()
-
-	carveSelected := *carveImageFlag != "" || *carveOutputFlag != ""
-	if carveSelected && (*carveImageFlag == "" || *carveOutputFlag == "") {
-		log.Fatal("[-] -carve-image and -carve-output must be provided together")
-	}
-	scanConfig, scanSelected, err := portScanConfigFromEnv()
+	config, err := loadConfig(os.Args[1:], os.Getenv)
 	if err != nil {
-		log.Fatalf("[-] Invalid port scan configuration: %v", err)
-	}
-	selectedIntegrations := 0
-	for _, selected := range []bool{*xbowFindingsFlag, *nodeZeroPathsFlag, *nodeZeroToSplunkFlag, *trackingServerFlag, carveSelected, scanSelected} {
-		if selected {
-			selectedIntegrations++
+		if errors.Is(err, flag.ErrHelp) {
+			return
 		}
-	}
-	if selectedIntegrations > 1 {
-		log.Fatal("[-] Choose only one security findings integration per run")
+		log.Fatalf("[-] Invalid configuration: %v", err)
 	}
 
-	if scanSelected {
-		RunAuthorizedPortScan(scanConfig.target, scanConfig.startPort, scanConfig.endPort, scanConfig.workerCount)
+	if config.scanSelected {
+		RunAuthorizedPortScan(config.scanConfig.target, config.scanConfig.startPort, config.scanConfig.endPort, config.scanConfig.workerCount)
 		return
 	}
-	if *xbowFindingsFlag {
+	if config.xbowFindings {
 		client := NewXBOWClient(os.Getenv("XBOW_API_KEY"))
-		findings, err := client.FetchAndLogFindings(*xbowAssetIDFlag)
+		findings, err := client.FetchAndLogFindings(config.xbowAssetID)
 		if err != nil {
 			log.Fatalf("[-] Failed to fetch XBOW findings: %v", err)
 		}
-		log.Printf("[+] Logged %d XBOW findings for asset %s", len(findings), *xbowAssetIDFlag)
+		log.Printf("[+] Logged %d XBOW findings for asset %s", len(findings), config.xbowAssetID)
 		return
 	}
-	if *nodeZeroPathsFlag {
+	if config.nodeZeroFindings {
 		log.Println("Initializing NodeZero security telemetry collector...")
 		client := NewNodeZeroClient()
 		paths, err := client.FetchAndLogAttackPaths()
@@ -248,7 +392,7 @@ func main() {
 		log.Printf("Successfully processed and logged %d attack paths.", len(paths))
 		return
 	}
-	if *nodeZeroToSplunkFlag {
+	if config.nodeZeroToSplunk {
 		log.Println("Fetching NodeZero attack-path metadata...")
 		client := NewNodeZeroClient()
 		paths, err := client.FetchDetailedAttackPaths()
@@ -261,18 +405,18 @@ func main() {
 		log.Printf("[+] Processed %d NodeZero attack paths through configured destinations", len(paths))
 		return
 	}
-	if *trackingServerFlag {
+	if config.trackingServer {
 		log.Println("Starting tracking endpoint at http://127.0.0.1:8080/track")
 		if err := http.ListenAndServe("127.0.0.1:8080", newTrackingHandler()); err != nil {
 			log.Fatalf("[-] Tracking server failed: %v", err)
 		}
 		return
 	}
-	if carveSelected {
+	if config.carveSelected {
 		events, carveErr := RunCarver(CarveConfig{
-			ImageFilePath: *carveImageFlag,
-			OutputFolder:  *carveOutputFlag,
-			MaxELFSize:    *carveELFMaxBytesFlag,
+			ImageFilePath: config.carveImage,
+			OutputFolder:  config.carveOutput,
+			MaxELFSize:    config.carveELFMaxBytes,
 		})
 		shipErr := ShipRecoveryEventsToSplunk(events)
 		if carveErr != nil {
@@ -292,7 +436,7 @@ func main() {
 		return
 	}
 
-	fmt.Printf("[*] Initializing log transmission to target: %s\n", *targetFlag)
+	fmt.Printf("[*] Initializing log transmission to target: %s\n", config.target)
 
 	// 2. Send the security event directly to Splunk HEC with retry and backoff.
 	event := SecurityEvent{
@@ -300,7 +444,7 @@ func main() {
 		EventType: "SECURITY_SCAN_EVENT",
 		Status:    "SUCCESS",
 	}
-	resp, err := forwardSecurityEventToDestinations(*targetFlag, *hecTokenFlag, event)
+	resp, err := forwardSecurityEventToDestinations(config.target, config.hecToken, event)
 	if err != nil {
 		log.Fatalf("[-] Failed to forward security event: %v", err)
 	}

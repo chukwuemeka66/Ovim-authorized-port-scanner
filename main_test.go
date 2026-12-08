@@ -56,6 +56,114 @@ func TestSendLogWithoutToken(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestHECTokenValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		token   string
+		want    string
+		wantErr bool
+	}{
+		{name: "missing", wantErr: true},
+		{name: "whitespace", token: " \t\r\n", wantErr: true},
+		{name: "embedded whitespace", token: "token value", wantErr: true},
+		{name: "placeholder", token: "YOUR_SPLUNK_HEC_TOKEN", wantErr: true},
+		{name: "trimmed real token", token: " token-value \n", want: "token-value"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := normalizedHECToken(tt.token)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("normalizedHECToken() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && got != tt.want {
+				t.Errorf("normalizedHECToken() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateSplunkHECURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		rawURL  string
+		wantErr bool
+	}{
+		{name: "https endpoint", rawURL: "https://splunk.example.test/services/collector"},
+		{name: "loopback http endpoint", rawURL: "http://127.0.0.1:8088/services/collector"},
+		{name: "ipv6 loopback http endpoint", rawURL: "http://[::1]:8088/services/collector"},
+		{name: "empty", rawURL: "", wantErr: true},
+		{name: "relative path", rawURL: "/services/collector", wantErr: true},
+		{name: "unsupported scheme", rawURL: "ftp://splunk.example.test/collector", wantErr: true},
+		{name: "remote http", rawURL: "http://splunk.example.test/collector", wantErr: true},
+		{name: "embedded credentials", rawURL: "https://user:pass@splunk.example.test/collector", wantErr: true},
+		{name: "query string", rawURL: "https://splunk.example.test/collector?token=value", wantErr: true},
+		{name: "fragment", rawURL: "https://splunk.example.test/collector#fragment", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateSplunkHECURL(tt.rawURL)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateSplunkHECURL() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadConfigValidatesDefaultHECConfiguration(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "missing token"},
+		{name: "whitespace token", env: map[string]string{"SPLUNK_HEC_TOKEN": " \t "}},
+		{name: "placeholder token", env: map[string]string{"SPLUNK_HEC_TOKEN": "YOUR_SPLUNK_HEC_TOKEN"}},
+		{name: "invalid URL", env: map[string]string{
+			"SPLUNK_HEC_URL":   "ftp://splunk.example.test/collector",
+			"SPLUNK_HEC_TOKEN": "valid-token",
+		}},
+		{name: "remote HTTP URL", env: map[string]string{
+			"SPLUNK_HEC_URL":   "http://splunk.example.test/collector",
+			"SPLUNK_HEC_TOKEN": "valid-token",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadConfig(nil, func(name string) string {
+				return tt.env[name]
+			})
+			if err == nil {
+				t.Fatal("loadConfig() error = nil, want configuration error")
+			}
+		})
+	}
+
+	t.Run("target flag is validated", func(t *testing.T) {
+		_, err := loadConfig(
+			[]string{"-target", "ftp://splunk.example.test/collector", "-token", "valid-token"},
+			func(string) string { return "" },
+		)
+		if err == nil {
+			t.Fatal("loadConfig() error = nil, want invalid -target error")
+		}
+	})
+
+	t.Run("scan mode does not require Splunk credentials", func(t *testing.T) {
+		env := map[string]string{
+			"PORT_SCAN_TARGET": "127.0.0.1",
+			"START_PORT":       "1",
+			"END_PORT":         "2",
+			"WORKER_COUNT":     "1",
+		}
+		config, err := loadConfig(nil, func(name string) string { return env[name] })
+		if err != nil {
+			t.Fatalf("loadConfig() error = %v", err)
+		}
+		if !config.scanSelected || config.scanConfig.target != "127.0.0.1" {
+			t.Errorf("loaded scan configuration = %+v, want loopback scan mode", config)
+		}
+	})
+}
+
 func TestSendLogToSplunkHEC(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Splunk test-token" {
@@ -305,10 +413,30 @@ func TestMainSubprocessModes(t *testing.T) {
 		}
 	})
 
-	t.Run("default HEC token is sent", func(t *testing.T) {
+	t.Run("missing and placeholder HEC tokens are rejected", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if got := r.Header.Get("Authorization"); got != "Splunk YOUR_SPLUNK_HEC_TOKEN" {
-				t.Errorf("Authorization = %q, want default placeholder token", got)
+			t.Errorf("unexpected HEC request without a valid token: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		for _, token := range []string{"", " \t ", "YOUR_SPLUNK_HEC_TOKEN"} {
+			environment := map[string]string{"SPLUNK_HEC_URL": server.URL}
+			if token != "" {
+				environment["SPLUNK_HEC_TOKEN"] = token
+			}
+			output, err := runMainBinary(binary, t.TempDir(), environment)
+			assertSubprocessFails(t, err)
+			if !strings.Contains(string(output), "SPLUNK_HEC_TOKEN") {
+				t.Errorf("error output %q does not identify invalid HEC token", output)
+			}
+		}
+	})
+
+	t.Run("configured HEC token and event are sent", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Splunk valid-test-token" {
+				t.Errorf("Authorization = %q, want configured token", got)
 			}
 			if got := r.Header.Get("Content-Type"); got != "application/json" {
 				t.Errorf("Content-Type = %q, want application/json", got)
@@ -326,7 +454,8 @@ func TestMainSubprocessModes(t *testing.T) {
 		defer server.Close()
 
 		output, err := runMainBinary(binary, t.TempDir(), map[string]string{
-			"SPLUNK_HEC_URL": server.URL,
+			"SPLUNK_HEC_URL":   server.URL,
+			"SPLUNK_HEC_TOKEN": "valid-test-token",
 		})
 		if err != nil {
 			t.Fatalf("default HEC command failed: %v\n%s", err, output)

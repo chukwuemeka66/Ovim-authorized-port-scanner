@@ -94,6 +94,15 @@ func ShipRecoveryEventsToSplunk(events []RecoveryEvent) error {
 }
 
 func postToSplunkHEC(ctx context.Context, client *http.Client, endpoint, token string, payload SplunkHECPayload) error {
+	if err := validateSplunkHECURL(endpoint); err != nil {
+		return fmt.Errorf("invalid Splunk HEC endpoint: %w", err)
+	}
+	var err error
+	token, err = normalizedHECToken(token)
+	if err != nil {
+		return err
+	}
+
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal Splunk HEC payload: %w", err)
@@ -123,11 +132,12 @@ func postToSplunkHEC(ctx context.Context, client *http.Client, endpoint, token s
 }
 
 func splunkHECEndpoint(rawURL string) (string, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" ||
-		(parsed.Scheme != "https" && parsed.Scheme != "http") ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("invalid SPLUNK_HEC_URL")
+	parsed, err := url.ParseRequestURI(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid SPLUNK_HEC_URL: %w", err)
+	}
+	if err := validateSplunkHECURL(rawURL); err != nil {
+		return "", fmt.Errorf("invalid SPLUNK_HEC_URL: %w", err)
 	}
 	if !strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/services/collector") {
 		parsed.Path = strings.TrimRight(parsed.Path, "/") + "/services/collector"
