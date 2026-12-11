@@ -98,7 +98,7 @@ func postToSplunkHEC(ctx context.Context, client *http.Client, endpoint, token s
 		return fmt.Errorf("invalid Splunk HEC endpoint: %w", err)
 	}
 	var err error
-	token, err = normalizedHECToken(token)
+	token, err = normalizeHECToken(token)
 	if err != nil {
 		return err
 	}

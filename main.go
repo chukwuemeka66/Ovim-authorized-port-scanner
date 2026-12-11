@@ -45,7 +45,7 @@ func sendLogWithRetry(target, token string, client *http.Client, payload []byte,
 	}
 	if token != "" {
 		var err error
-		token, err = normalizedHECToken(token)
+		token, err = normalizeHECToken(token)
 		if err != nil {
 			return nil, err
 		}
@@ -111,7 +111,7 @@ func sendSecurityEventToSplunkHEC(splunkURL, hecToken string, event SecurityEven
 	return sendLog(splunkURL, hecToken, client, payload)
 }
 
-func normalizedHECToken(token string) (string, error) {
+func normalizeHECToken(token string) (string, error) {
 	token = strings.TrimSpace(token)
 	lowerToken := strings.ToLower(token)
 	if token == "" {
@@ -120,7 +120,7 @@ func normalizedHECToken(token string) (string, error) {
 	if strings.IndexFunc(token, unicode.IsSpace) >= 0 {
 		return "", fmt.Errorf("Splunk HEC token must not contain whitespace")
 	}
-	if lowerToken == "your_splunk_hec_token" ||
+	if strings.HasPrefix(lowerToken, "your_splunk") ||
 		strings.Contains(lowerToken, "placeholder") ||
 		strings.HasPrefix(lowerToken, "your-") ||
 		strings.Contains(lowerToken, "replace-with-your") {
@@ -298,7 +298,7 @@ func loadConfig(args []string, getenv func(string) string) (appConfig, error) {
 		if err := validateSplunkHECURL(config.target); err != nil {
 			return appConfig{}, err
 		}
-		config.hecToken, err = normalizedHECToken(config.hecToken)
+		config.hecToken, err = normalizeHECToken(config.hecToken)
 		if err != nil {
 			return appConfig{}, fmt.Errorf("SPLUNK_HEC_TOKEN: %w", err)
 		}
@@ -317,7 +317,7 @@ func validateHECConfig(rawURL, token string) error {
 	if err := validateSplunkHECURL(rawURL); err != nil {
 		return fmt.Errorf("SPLUNK_HEC_URL: %w", err)
 	}
-	if _, err := normalizedHECToken(token); err != nil {
+	if _, err := normalizeHECToken(token); err != nil {
 		return fmt.Errorf("SPLUNK_HEC_TOKEN: %w", err)
 	}
 	return nil

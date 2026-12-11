@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -71,12 +74,12 @@ func TestHECTokenValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := normalizedHECToken(tt.token)
+			got, err := normalizeHECToken(tt.token)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("normalizedHECToken() error = %v, wantErr %v", err, tt.wantErr)
+				t.Fatalf("normalizeHECToken() error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if err == nil && got != tt.want {
-				t.Errorf("normalizedHECToken() = %q, want %q", got, tt.want)
+				t.Errorf("normalizeHECToken() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -162,6 +165,79 @@ func TestLoadConfigValidatesDefaultHECConfiguration(t *testing.T) {
 			t.Errorf("loaded scan configuration = %+v, want loopback scan mode", config)
 		}
 	})
+}
+
+func TestLoadConfigModeAndFlagValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		wantErr bool
+	}{
+		{
+			name:    "two integration flags are rejected",
+			args:    []string{"-xbow-findings", "-nodezero-findings"},
+			wantErr: true,
+		},
+		{
+			name:    "runtime modes are mutually exclusive",
+			args:    []string{"-tracking-server"},
+			env:     map[string]string{"PORT_SCAN_TARGET": "127.0.0.1", "START_PORT": "1", "END_PORT": "2", "WORKER_COUNT": "1"},
+			wantErr: true,
+		},
+		{name: "image requires output", args: []string{"-carve-image", "image.raw"}, wantErr: true},
+		{name: "output requires image", args: []string{"-carve-output", "recovered"}, wantErr: true},
+		{
+			name: "valid carve config",
+			args: []string{"-carve-image", "image.raw", "-carve-output", "recovered"},
+			env: map[string]string{
+				"SPLUNK_HEC_URL":   "https://splunk.example.test/services/collector",
+				"SPLUNK_HEC_TOKEN": "valid-token",
+			},
+		},
+		{
+			name:    "NodeZero Splunk mode requires valid HEC configuration",
+			args:    []string{"-nodezero-to-splunk"},
+			env:     map[string]string{"SPLUNK_HEC_URL": "https://splunk.example.test/services/collector"},
+			wantErr: true,
+		},
+		{
+			name:    "non-loopback scan target is rejected",
+			env:     map[string]string{"PORT_SCAN_TARGET": "192.0.2.1", "START_PORT": "1", "END_PORT": "2", "WORKER_COUNT": "1"},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := loadConfig(tt.args, func(name string) string { return tt.env[name] })
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("loadConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && tt.name == "valid carve config" {
+				if !config.carveSelected || config.carveImage != "image.raw" || config.carveOutput != "recovered" {
+					t.Errorf("loaded carve config = %+v, unexpected", config)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfigAcceptsLoopbackHTTPAndRejectsRemoteHTTP(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		target  string
+		wantErr bool
+	}{
+		{name: "loopback HTTP accepted", target: "http://127.0.0.1:8088/services/collector"},
+		{name: "remote HTTP rejected", target: "http://splunk.example.test:8088/services/collector", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := loadConfig([]string{"-target", test.target, "-token", "valid-token"}, func(string) string { return "" })
+			if (err != nil) != test.wantErr {
+				t.Fatalf("loadConfig() error = %v, wantErr %v", err, test.wantErr)
+			}
+		})
+	}
 }
 
 func TestSendLogToSplunkHEC(t *testing.T) {
@@ -397,6 +473,28 @@ func TestSendLogUsesThreeSecondBackoffAndAtMostThreeAttempts(t *testing.T) {
 
 func TestMainSubprocessModes(t *testing.T) {
 	binary := buildMainBinary(t)
+
+	t.Run("port scan stays on loopback and finds local listener", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen on loopback: %v", err)
+		}
+		defer listener.Close()
+		port := listener.Addr().(*net.TCPAddr).Port
+
+		output, err := runMainBinary(binary, t.TempDir(), map[string]string{
+			"PORT_SCAN_TARGET": "127.0.0.1",
+			"START_PORT":       strconv.Itoa(port),
+			"END_PORT":         strconv.Itoa(port),
+			"WORKER_COUNT":     "1",
+		})
+		if err != nil {
+			t.Fatalf("loopback scan failed: %v\n%s", err, output)
+		}
+		if !strings.Contains(string(output), fmt.Sprintf("Port %d: OPEN", port)) {
+			t.Errorf("scan output %q does not report loopback listener on port %d as open", output, port)
+		}
+	})
 
 	t.Run("mutually exclusive integrations fail", func(t *testing.T) {
 		_, err := runMainBinary(binary, t.TempDir(), nil, "-xbow-findings", "-nodezero-findings")
