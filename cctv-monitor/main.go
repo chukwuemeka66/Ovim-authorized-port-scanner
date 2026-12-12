@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,14 +26,20 @@ import (
 )
 
 type CameraConfig struct {
-	IP                      string
-	MJPEGURL                string
-	RTSPURL                 string
-	Listen                  string
-	AppliedComputeAPIKey    string
-	AppliedComputeBaseURL   string
-	AppliedComputeModel     string
-	AppliedComputeThreshold float64
+	IP                       string
+	MJPEGURL                 string
+	RTSPURL                  string
+	Listen                   string
+	AppliedComputeAPIKey     string
+	AppliedComputeBaseURL    string
+	AppliedComputeModel      string
+	AppliedComputeThreshold  float64
+	SplunkHECURL             string
+	SplunkHECToken           string
+	SplunkIndex              string
+	SplunkSource             string
+	SplunkSourcetype         string
+	SplunkInsecureSkipVerify string
 }
 
 type Monitor struct {
@@ -74,15 +81,28 @@ func loadConfig() CameraConfig {
 		}
 	}
 	return CameraConfig{
-		IP:                      ip,
-		MJPEGURL:                mjpeg,
-		RTSPURL:                 rtsp,
-		Listen:                  listen,
-		AppliedComputeAPIKey:    os.Getenv("APPLIED_COMPUTE_API_KEY"),
-		AppliedComputeBaseURL:   os.Getenv("APPLIED_COMPUTE_BASE_URL"),
-		AppliedComputeModel:     os.Getenv("APPLIED_COMPUTE_MODEL"),
-		AppliedComputeThreshold: threshold,
+		IP:                       ip,
+		MJPEGURL:                 mjpeg,
+		RTSPURL:                  rtsp,
+		Listen:                   listen,
+		AppliedComputeAPIKey:     os.Getenv("APPLIED_COMPUTE_API_KEY"),
+		AppliedComputeBaseURL:    os.Getenv("APPLIED_COMPUTE_BASE_URL"),
+		AppliedComputeModel:      os.Getenv("APPLIED_COMPUTE_MODEL"),
+		AppliedComputeThreshold:  threshold,
+		SplunkHECURL:             os.Getenv("SPLUNK_HEC_URL"),
+		SplunkHECToken:           os.Getenv("SPLUNK_HEC_TOKEN"),
+		SplunkIndex:              os.Getenv("SPLUNK_INDEX"),
+		SplunkSource:             envOrDefault("SPLUNK_SOURCE", "cctv-monitor"),
+		SplunkSourcetype:         envOrDefault("SPLUNK_SOURCETYPE", "_json"),
+		SplunkInsecureSkipVerify: os.Getenv("SPLUNK_INSECURE_SKIP_VERIFY"),
 	}
+}
+
+func envOrDefault(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func validateConfig(cfg CameraConfig) error {
@@ -123,6 +143,26 @@ func validateConfig(cfg CameraConfig) error {
 		baseURL, err := url.ParseRequestURI(cfg.AppliedComputeBaseURL)
 		if err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
 			return fmt.Errorf("APPLIED_COMPUTE_BASE_URL must be an absolute http or https URL")
+		}
+	}
+
+	splunkConfigured := cfg.SplunkHECURL != "" || cfg.SplunkHECToken != ""
+	if splunkConfigured {
+		if cfg.SplunkHECURL == "" || cfg.SplunkHECToken == "" {
+			return fmt.Errorf("SPLUNK_HEC_URL and SPLUNK_HEC_TOKEN must be set together")
+		}
+		hecURL, err := url.ParseRequestURI(cfg.SplunkHECURL)
+		if err != nil || hecURL.Host == "" || hecURL.User != nil ||
+			(hecURL.Scheme != "http" && hecURL.Scheme != "https") {
+			return fmt.Errorf("SPLUNK_HEC_URL must be an absolute http or https URL")
+		}
+		if cfg.SplunkSource == "" || cfg.SplunkSourcetype == "" {
+			return fmt.Errorf("SPLUNK_SOURCE and SPLUNK_SOURCETYPE must not be empty")
+		}
+		if cfg.SplunkInsecureSkipVerify != "" {
+			if _, err := strconv.ParseBool(cfg.SplunkInsecureSkipVerify); err != nil {
+				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must be a boolean")
+			}
 		}
 	}
 
@@ -229,7 +269,27 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 		savedPath := m.saveSnapshot(jpegBytes, alertTS)
 		m.mu.Lock()
 		m.lastAlertFile = savedPath
+		event := aiEventMetadata{
+			CameraIP:      m.cfg.IP,
+			MJPEGURL:      redactURLCredentials(m.cfg.MJPEGURL),
+			RTSPURL:       redactURLCredentials(m.cfg.RTSPURL),
+			WebAddr:       m.cfg.Listen,
+			Timestamp:     alertTS.UTC().Format(time.RFC3339),
+			Trigger:       fmt.Sprintf("motion detection (%.2f%% frame change)", changeRatio*100),
+			AlertCount:    m.alertCount,
+			LastAlertTime: alertTS.UTC().Format(time.RFC3339),
+			LastSnapshot:  savedPath,
+		}
 		m.mu.Unlock()
+		m.sendSplunkEvent(splunkEvent{
+			EventType:     "motion_alert",
+			CameraIP:      event.CameraIP,
+			MJPEGURL:      event.MJPEGURL,
+			RTSPURL:       event.RTSPURL,
+			Timestamp:     event.Timestamp,
+			Trigger:       event.Trigger,
+			AlertSnapshot: savedPath,
+		})
 		m.startAIAnalysis(jpegBytes, alertTS, changeRatio)
 	}
 }
@@ -273,6 +333,35 @@ type aiAnalysis struct {
 	IsIntrusion bool     `json:"is_intrusion"`
 	Confidence  *float64 `json:"confidence"`
 	Summary     string   `json:"summary"`
+}
+
+type splunkEvent struct {
+	EventType     string   `json:"event_type"`
+	CameraIP      string   `json:"camera_ip"`
+	MJPEGURL      string   `json:"mjpeg_url"`
+	RTSPURL       string   `json:"rtsp_url,omitempty"`
+	Timestamp     string   `json:"timestamp"`
+	Trigger       string   `json:"trigger,omitempty"`
+	AlertSnapshot string   `json:"alert_snapshot,omitempty"`
+	IsIntrusion   *bool    `json:"is_intrusion,omitempty"`
+	Confidence    *float64 `json:"confidence,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	AppliedModel  string   `json:"applied_compute_model,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+type splunkHECEnvelope struct {
+	Time       int64       `json:"time"`
+	Host       string      `json:"host"`
+	Source     string      `json:"source"`
+	Sourcetype string      `json:"sourcetype"`
+	Index      string      `json:"index,omitempty"`
+	Event      splunkEvent `json:"event"`
+}
+
+type splunkHECResponse struct {
+	Code int    `json:"code"`
+	Text string `json:"text"`
 }
 
 type aiChatCompletionResponse struct {
@@ -348,25 +437,120 @@ func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float6
 		result, err := analyzeWithAppliedCompute(ctx, m.cfg, event, frameCopy)
 		if err != nil {
 			log.Printf("Applied Compute analysis failed: %v", err)
+			m.sendSplunkEvent(splunkEvent{
+				EventType: "ai_analysis_error",
+				CameraIP:  event.CameraIP,
+				MJPEGURL:  event.MJPEGURL,
+				RTSPURL:   event.RTSPURL,
+				Timestamp: event.Timestamp,
+				Trigger:   event.Trigger,
+				Error:     err.Error(),
+			})
 			return
 		}
 		log.Printf("Applied Compute analysis: intrusion=%t confidence=%.3f summary=%q",
 			result.IsIntrusion, *result.Confidence, result.Summary)
-		if !result.IsIntrusion || *result.Confidence < m.cfg.AppliedComputeThreshold {
-			return
+		alertPath := event.LastSnapshot
+		if result.IsIntrusion && *result.Confidence >= m.cfg.AppliedComputeThreshold {
+			path, err := m.saveAIAlert(frameCopy, ts)
+			if err != nil {
+				log.Printf("Failed to save Applied Compute alert: %v", err)
+				return
+			}
+			m.mu.Lock()
+			m.lastAlertFile = path
+			m.mu.Unlock()
+			alertPath = path
+			log.Printf("[AI INTRUSION ALERT] Camera %s | Confidence: %.3f | Snapshot: %s",
+				m.cfg.IP, *result.Confidence, path)
 		}
 
-		path, err := m.saveAIAlert(frameCopy, ts)
-		if err != nil {
-			log.Printf("Failed to save Applied Compute alert: %v", err)
-			return
-		}
-		m.mu.Lock()
-		m.lastAlertFile = path
-		m.mu.Unlock()
-		log.Printf("[AI INTRUSION ALERT] Camera %s | Confidence: %.3f | Snapshot: %s",
-			m.cfg.IP, *result.Confidence, path)
+		m.sendSplunkEvent(splunkEvent{
+			EventType:     "ai_analysis_result",
+			CameraIP:      event.CameraIP,
+			MJPEGURL:      event.MJPEGURL,
+			RTSPURL:       event.RTSPURL,
+			Timestamp:     event.Timestamp,
+			Trigger:       event.Trigger,
+			AlertSnapshot: alertPath,
+			IsIntrusion:   &result.IsIntrusion,
+			Confidence:    result.Confidence,
+			Summary:       result.Summary,
+			AppliedModel:  m.cfg.AppliedComputeModel,
+		})
 	}()
+}
+
+func (m *Monitor) sendSplunkEvent(event splunkEvent) {
+	if m.cfg.SplunkHECURL == "" || m.cfg.SplunkHECToken == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shipToSplunkHEC(ctx, m.cfg, event); err != nil {
+			log.Printf("Splunk HEC event delivery failed: %v", err)
+		}
+	}()
+}
+
+func shipToSplunkHEC(ctx context.Context, cfg CameraConfig, event splunkEvent) error {
+	timestamp, err := time.Parse(time.RFC3339, event.Timestamp)
+	if err != nil {
+		return fmt.Errorf("parse Splunk event timestamp: %w", err)
+	}
+	envelope := splunkHECEnvelope{
+		Time:       timestamp.Unix(),
+		Host:       "cctv-monitor",
+		Source:     cfg.SplunkSource,
+		Sourcetype: cfg.SplunkSourcetype,
+		Index:      cfg.SplunkIndex,
+		Event:      event,
+	}
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return fmt.Errorf("encode Splunk HEC event: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.SplunkHECURL, bytes.NewReader(encoded))
+	if err != nil {
+		return fmt.Errorf("create Splunk HEC request: %w", err)
+	}
+	req.Header.Set("Authorization", "Splunk "+cfg.SplunkHECToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	skipVerify := false
+	if cfg.SplunkInsecureSkipVerify != "" {
+		skipVerify, err = strconv.ParseBool(cfg.SplunkInsecureSkipVerify)
+		if err != nil {
+			return fmt.Errorf("parse SPLUNK_INSECURE_SKIP_VERIFY: %w", err)
+		}
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: skipVerify}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send Splunk HEC event: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		details, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("Splunk HEC returned %s: %s", resp.Status, strings.TrimSpace(string(details)))
+	}
+	var response splunkHECResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&response); err != nil {
+		return fmt.Errorf("decode Splunk HEC response: %w", err)
+	}
+	if response.Code != 0 {
+		return fmt.Errorf("Splunk HEC rejected event (code %d): %s", response.Code, response.Text)
+	}
+	return nil
 }
 
 func analyzeWithAppliedCompute(ctx context.Context, cfg CameraConfig, event aiEventMetadata, frame []byte) (aiAnalysis, error) {

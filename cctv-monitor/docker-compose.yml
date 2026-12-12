@@ -7,6 +7,12 @@ services:
     environment:
       CAM_IP: host.docker.internal
       CAM_MJPEG_URL: http://host.docker.internal:8080/mjpeg
+      SPLUNK_HEC_URL: ${SPLUNK_HEC_URL:-}
+      SPLUNK_HEC_TOKEN: ${SPLUNK_HEC_TOKEN:-}
+      SPLUNK_INDEX: ${SPLUNK_INDEX:-}
+      SPLUNK_SOURCE: ${SPLUNK_SOURCE:-cctv-monitor}
+      SPLUNK_SOURCETYPE: ${SPLUNK_SOURCETYPE:-_json}
+      SPLUNK_INSECURE_SKIP_VERIFY: ${SPLUNK_INSECURE_SKIP_VERIFY:-false}
     ports:
       - "8081:8080"
     volumes:

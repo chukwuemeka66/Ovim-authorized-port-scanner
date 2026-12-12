@@ -17,6 +17,7 @@ func unsetCameraEnv(t *testing.T) {
 	for _, k := range []string{
 		"CAM_IP", "CAM_MJPEG_URL", "CAM_RTSP_URL", "WEB_ADDR",
 		"APPLIED_COMPUTE_API_KEY", "APPLIED_COMPUTE_BASE_URL", "APPLIED_COMPUTE_MODEL", "APPLIED_COMPUTE_THRESHOLD",
+		"SPLUNK_HEC_URL", "SPLUNK_HEC_TOKEN", "SPLUNK_INDEX", "SPLUNK_SOURCE", "SPLUNK_SOURCETYPE", "SPLUNK_INSECURE_SKIP_VERIFY",
 	} {
 		prev, existed := os.LookupEnv(k)
 		_ = os.Unsetenv(k)
@@ -47,6 +48,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.AppliedComputeThreshold != 0.75 {
 		t.Fatalf("expected default Applied Compute threshold 0.75, got %v", cfg.AppliedComputeThreshold)
+	}
+	if cfg.SplunkSource != "cctv-monitor" || cfg.SplunkSourcetype != "_json" {
+		t.Fatalf("unexpected Splunk defaults: source=%q sourcetype=%q", cfg.SplunkSource, cfg.SplunkSourcetype)
 	}
 }
 
@@ -144,6 +148,157 @@ func TestValidateConfigRejectsIncompleteAppliedComputeConfig(t *testing.T) {
 	}
 	if err := validateConfig(cfg); err == nil {
 		t.Fatal("expected incomplete Applied Compute configuration error")
+	}
+}
+
+func TestLoadConfigSplunkOverrides(t *testing.T) {
+	t.Setenv("SPLUNK_HEC_URL", "https://splunk.example:8088/services/collector/event")
+	t.Setenv("SPLUNK_HEC_TOKEN", "test-hec-token")
+	t.Setenv("SPLUNK_INDEX", "cctv_security")
+	t.Setenv("SPLUNK_SOURCE", "camera-monitor")
+	t.Setenv("SPLUNK_SOURCETYPE", "cctv_json")
+	t.Setenv("SPLUNK_INSECURE_SKIP_VERIFY", "true")
+
+	cfg := loadConfig()
+
+	if cfg.SplunkHECURL != "https://splunk.example:8088/services/collector/event" ||
+		cfg.SplunkHECToken != "test-hec-token" || cfg.SplunkIndex != "cctv_security" ||
+		cfg.SplunkSource != "camera-monitor" || cfg.SplunkSourcetype != "cctv_json" ||
+		cfg.SplunkInsecureSkipVerify != "true" {
+		t.Fatalf("unexpected Splunk configuration: %+v", cfg)
+	}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected valid Splunk configuration, got %v", err)
+	}
+}
+
+func TestValidateConfigRejectsInvalidSplunkConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  CameraConfig
+	}{
+		{
+			name: "missing token",
+			cfg: CameraConfig{
+				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
+				SplunkHECURL: "https://splunk.example:8088/services/collector",
+			},
+		},
+		{
+			name: "invalid URL",
+			cfg: CameraConfig{
+				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
+				SplunkHECURL: "ftp://splunk.example/services/collector", SplunkHECToken: "token",
+			},
+		},
+		{
+			name: "URL credentials",
+			cfg: CameraConfig{
+				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
+				SplunkHECURL: "https://user:password@splunk.example:8088/services/collector", SplunkHECToken: "token",
+			},
+		},
+		{
+			name: "invalid TLS flag",
+			cfg: CameraConfig{
+				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
+				SplunkHECURL: "https://splunk.example:8088/services/collector", SplunkHECToken: "token",
+				SplunkSource: "cctv-monitor", SplunkSourcetype: "_json", SplunkInsecureSkipVerify: "sometimes",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateConfig(tt.cfg); err == nil {
+				t.Fatal("expected invalid Splunk configuration error")
+			}
+		})
+	}
+}
+
+func TestShipToSplunkHECSendsEnvelopeAndEvent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if got := r.Header.Get("Authorization"); got != "Splunk test-hec-token" {
+			t.Errorf("unexpected authorization header %q", got)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("unexpected content type %q", got)
+		}
+		var envelope splunkHECEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Errorf("decode HEC request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if envelope.Time != 1797110100 || envelope.Host != "cctv-monitor" ||
+			envelope.Source != "cctv-monitor" || envelope.Sourcetype != "_json" ||
+			envelope.Index != "cctv_security" {
+			t.Errorf("unexpected HEC envelope: %+v", envelope)
+		}
+		if envelope.Event.EventType != "ai_analysis_result" ||
+			envelope.Event.CameraIP != "192.168.1.50" ||
+			envelope.Event.MJPEGURL != "http://camera/mjpeg" ||
+			envelope.Event.IsIntrusion == nil || !*envelope.Event.IsIntrusion ||
+			envelope.Event.Confidence == nil || *envelope.Event.Confidence != 0.91 ||
+			envelope.Event.AlertSnapshot != "alerts/ai_intrusion_20261212T211500Z.jpg" {
+			t.Errorf("unexpected HEC event: %+v", envelope.Event)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"text":"Success"}`))
+	}))
+	defer server.Close()
+
+	intrusion := true
+	confidence := 0.91
+	err := shipToSplunkHEC(context.Background(), CameraConfig{
+		SplunkHECURL:     server.URL,
+		SplunkHECToken:   "test-hec-token",
+		SplunkIndex:      "cctv_security",
+		SplunkSource:     "cctv-monitor",
+		SplunkSourcetype: "_json",
+	}, splunkEvent{
+		EventType:     "ai_analysis_result",
+		CameraIP:      "192.168.1.50",
+		MJPEGURL:      "http://camera/mjpeg",
+		Timestamp:     "2026-12-12T21:15:00Z",
+		AlertSnapshot: "alerts/ai_intrusion_20261212T211500Z.jpg",
+		IsIntrusion:   &intrusion,
+		Confidence:    &confidence,
+	})
+	if err != nil {
+		t.Fatalf("shipToSplunkHEC returned error: %v", err)
+	}
+}
+
+func TestShipToSplunkHECRejectsHECErrorResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":4,"text":"Invalid token"}`))
+	}))
+	defer server.Close()
+
+	err := shipToSplunkHEC(context.Background(), CameraConfig{
+		SplunkHECURL: server.URL, SplunkHECToken: "test-hec-token",
+	}, splunkEvent{Timestamp: "2026-12-12T21:15:00Z"})
+	if err == nil {
+		t.Fatal("expected HEC rejection error")
+	}
+}
+
+func TestShipToSplunkHECSkipsVerificationWhenConfigured(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"text":"Success"}`))
+	}))
+	defer server.Close()
+
+	err := shipToSplunkHEC(context.Background(), CameraConfig{
+		SplunkHECURL:             server.URL,
+		SplunkHECToken:           "test-hec-token",
+		SplunkInsecureSkipVerify: "true",
+	}, splunkEvent{Timestamp: "2026-12-12T21:15:00Z"})
+	if err != nil {
+		t.Fatalf("shipToSplunkHEC with TLS verification disabled returned error: %v", err)
 	}
 }
 
