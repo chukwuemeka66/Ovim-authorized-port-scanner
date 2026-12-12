@@ -270,9 +270,9 @@ type aiChatCompletionRequest struct {
 }
 
 type aiAnalysis struct {
-	IsIntrusion bool    `json:"is_intrusion"`
-	Confidence  float64 `json:"confidence"`
-	Summary     string  `json:"summary"`
+	IsIntrusion bool     `json:"is_intrusion"`
+	Confidence  *float64 `json:"confidence"`
+	Summary     string   `json:"summary"`
 }
 
 type aiChatCompletionResponse struct {
@@ -297,6 +297,15 @@ func completionURL(baseURL string) string {
 	return parsed.String()
 }
 
+func redactURLCredentials(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	parsed.User = nil
+	return parsed.String()
+}
+
 func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float64) {
 	if m.cfg.AppliedComputeAPIKey == "" {
 		return
@@ -314,8 +323,8 @@ func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float6
 	}
 	event := aiEventMetadata{
 		CameraIP:      m.cfg.IP,
-		MJPEGURL:      m.cfg.MJPEGURL,
-		RTSPURL:       m.cfg.RTSPURL,
+		MJPEGURL:      redactURLCredentials(m.cfg.MJPEGURL),
+		RTSPURL:       redactURLCredentials(m.cfg.RTSPURL),
 		WebAddr:       m.cfg.Listen,
 		Timestamp:     ts.UTC().Format(time.RFC3339),
 		Trigger:       fmt.Sprintf("motion detection (%.2f%% frame change)", changeRatio*100),
@@ -341,8 +350,8 @@ func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float6
 			return
 		}
 		log.Printf("Applied Compute analysis: intrusion=%t confidence=%.3f summary=%q",
-			result.IsIntrusion, result.Confidence, result.Summary)
-		if !result.IsIntrusion || result.Confidence < m.cfg.AppliedComputeThreshold {
+			result.IsIntrusion, *result.Confidence, result.Summary)
+		if !result.IsIntrusion || *result.Confidence < m.cfg.AppliedComputeThreshold {
 			return
 		}
 
@@ -355,7 +364,7 @@ func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float6
 		m.lastAlertFile = path
 		m.mu.Unlock()
 		log.Printf("[AI INTRUSION ALERT] Camera %s | Confidence: %.3f | Snapshot: %s",
-			m.cfg.IP, result.Confidence, path)
+			m.cfg.IP, *result.Confidence, path)
 	}()
 }
 
@@ -419,7 +428,10 @@ func analyzeWithAppliedCompute(ctx context.Context, cfg CameraConfig, event aiEv
 	if err := json.Unmarshal([]byte(completion.Choices[0].Message.Content), &result); err != nil {
 		return aiAnalysis{}, fmt.Errorf("decode Applied Compute analysis JSON: %w", err)
 	}
-	if math.IsNaN(result.Confidence) || math.IsInf(result.Confidence, 0) || result.Confidence < 0 || result.Confidence > 1 {
+	if result.Confidence == nil {
+		return aiAnalysis{}, fmt.Errorf("Applied Compute response did not contain confidence")
+	}
+	if math.IsNaN(*result.Confidence) || math.IsInf(*result.Confidence, 0) || *result.Confidence < 0 || *result.Confidence > 1 {
 		return aiAnalysis{}, fmt.Errorf("Applied Compute returned confidence outside [0,1]")
 	}
 	return result, nil

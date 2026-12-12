@@ -206,7 +206,7 @@ func TestAnalyzeWithAppliedComputeSendsOpenAICompatibleRequest(t *testing.T) {
 	if model != "vision-model" {
 		t.Fatalf("expected model vision-model, got %q", model)
 	}
-	if !result.IsIntrusion || result.Confidence != 0.91 || result.Summary != "Person near entrance" {
+	if !result.IsIntrusion || result.Confidence == nil || *result.Confidence != 0.91 || result.Summary != "Person near entrance" {
 		t.Fatalf("unexpected analysis result: %+v", result)
 	}
 	if len(content) != 2 || content[0].Type != "text" || !bytes.Contains([]byte(content[0].Text), []byte(`"cam_ip":"192.168.1.50"`)) {
@@ -214,6 +214,13 @@ func TestAnalyzeWithAppliedComputeSendsOpenAICompatibleRequest(t *testing.T) {
 	}
 	if content[1].Type != "image_url" || content[1].ImageURL.URL != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(frame) {
 		t.Fatalf("expected JPEG data URL in user content, got %+v", content[1])
+	}
+}
+
+func TestRedactURLCredentials(t *testing.T) {
+	got := redactURLCredentials("rtsp://camera-user:camera-password@camera.local:554/stream")
+	if got != "rtsp://camera.local:554/stream" {
+		t.Fatalf("expected URL credentials to be removed, got %q", got)
 	}
 }
 
