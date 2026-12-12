@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -140,8 +141,9 @@ func validateConfig(cfg CameraConfig) error {
 			return fmt.Errorf("APPLIED_COMPUTE_API_KEY, APPLIED_COMPUTE_BASE_URL, and APPLIED_COMPUTE_MODEL must be set together")
 		}
 		baseURL, err := url.ParseRequestURI(cfg.AppliedComputeBaseURL)
-		if err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
-			return fmt.Errorf("APPLIED_COMPUTE_BASE_URL must be an absolute http or https URL")
+		if err != nil || baseURL.Host == "" || baseURL.User != nil ||
+			(baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+			return fmt.Errorf("APPLIED_COMPUTE_BASE_URL must be an absolute http or https URL without embedded credentials")
 		}
 	}
 
@@ -159,17 +161,24 @@ func validateConfig(cfg CameraConfig) error {
 			return fmt.Errorf("SPLUNK_SOURCE and SPLUNK_SOURCETYPE must not be empty")
 		}
 		if cfg.SplunkInsecureSkipVerify != "" {
-			skipVerify, err := strconv.ParseBool(cfg.SplunkInsecureSkipVerify)
-			if err != nil {
-				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must be a boolean")
-			}
-			if skipVerify {
-				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must not be enabled: Splunk TLS certificates must be verified")
+			if _, err := parseStrictBool(cfg.SplunkInsecureSkipVerify); err != nil {
+				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must be true or false")
 			}
 		}
 	}
 
 	return nil
+}
+
+func parseStrictBool(value string) (bool, error) {
+	switch value {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q", value)
+	}
 }
 
 func loadEnvFile(path string) error {
@@ -524,15 +533,16 @@ func shipToSplunkHEC(ctx context.Context, cfg CameraConfig, event splunkEvent) e
 
 	skipVerify := false
 	if cfg.SplunkInsecureSkipVerify != "" {
-		skipVerify, err = strconv.ParseBool(cfg.SplunkInsecureSkipVerify)
+		skipVerify, err = parseStrictBool(cfg.SplunkInsecureSkipVerify)
 		if err != nil {
 			return fmt.Errorf("parse SPLUNK_INSECURE_SKIP_VERIFY: %w", err)
 		}
 	}
-	if skipVerify {
-		return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must not be enabled")
-	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: skipVerify,
+	}
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: transport,

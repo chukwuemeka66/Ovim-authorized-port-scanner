@@ -151,6 +151,20 @@ func TestValidateConfigRejectsIncompleteAppliedComputeConfig(t *testing.T) {
 	}
 }
 
+func TestValidateConfigRejectsAppliedComputeURLCredentials(t *testing.T) {
+	cfg := CameraConfig{
+		MJPEGURL:              "http://camera/mjpeg",
+		RTSPURL:               "rtsp://camera/stream",
+		Listen:                ":8080",
+		AppliedComputeAPIKey:  "test-token",
+		AppliedComputeBaseURL: "https://user:password@inference.example/v1",
+		AppliedComputeModel:   "vision-model",
+	}
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("expected embedded Applied Compute URL credentials to be rejected")
+	}
+}
+
 func TestLoadConfigSplunkOverrides(t *testing.T) {
 	t.Setenv("SPLUNK_HEC_URL", "https://splunk.example:8088/services/collector/event")
 	t.Setenv("SPLUNK_HEC_TOKEN", "test-hec-token")
@@ -204,6 +218,14 @@ func TestValidateConfigRejectsInvalidSplunkConfig(t *testing.T) {
 				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
 				SplunkHECURL: "https://splunk.example:8088/services/collector", SplunkHECToken: "token",
 				SplunkSource: "cctv-monitor", SplunkSourcetype: "_json", SplunkInsecureSkipVerify: "sometimes",
+			},
+		},
+		{
+			name: "non-canonical TLS flag",
+			cfg: CameraConfig{
+				MJPEGURL: "http://camera/mjpeg", RTSPURL: "rtsp://camera/stream", Listen: ":8080",
+				SplunkHECURL: "https://splunk.example:8088/services/collector", SplunkHECToken: "token",
+				SplunkSource: "cctv-monitor", SplunkSourcetype: "_json", SplunkInsecureSkipVerify: "1",
 			},
 		},
 	}
