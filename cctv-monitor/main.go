@@ -314,6 +314,7 @@ func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float6
 	m.mu.Lock()
 	if m.aiInFlight {
 		m.mu.Unlock()
+		log.Printf("Skipping Applied Compute analysis: previous request is still in flight")
 		return
 	}
 	m.aiInFlight = true
