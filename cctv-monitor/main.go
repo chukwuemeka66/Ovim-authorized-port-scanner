@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -530,9 +529,10 @@ func shipToSplunkHEC(ctx context.Context, cfg CameraConfig, event splunkEvent) e
 			return fmt.Errorf("parse SPLUNK_INSECURE_SKIP_VERIFY: %w", err)
 		}
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: skipVerify}
+	if skipVerify {
+		return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must not be enabled")
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: transport,
