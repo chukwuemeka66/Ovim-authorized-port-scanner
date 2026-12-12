@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"image/jpeg"
+	"io"
 	"log"
 	"math"
 	"mime/multipart"
@@ -22,10 +25,14 @@ import (
 )
 
 type CameraConfig struct {
-	IP       string
-	MJPEGURL string
-	RTSPURL  string
-	Listen   string
+	IP                      string
+	MJPEGURL                string
+	RTSPURL                 string
+	Listen                  string
+	AppliedComputeAPIKey    string
+	AppliedComputeBaseURL   string
+	AppliedComputeModel     string
+	AppliedComputeThreshold float64
 }
 
 type Monitor struct {
@@ -37,6 +44,7 @@ type Monitor struct {
 	lastAlert     time.Time
 	alertCount    int
 	lastAlertFile string
+	aiInFlight    bool
 }
 
 func loadConfig() CameraConfig {
@@ -56,11 +64,24 @@ func loadConfig() CameraConfig {
 	if listen == "" {
 		listen = ":8080"
 	}
+	threshold := 0.75
+	if rawThreshold := os.Getenv("APPLIED_COMPUTE_THRESHOLD"); rawThreshold != "" {
+		parsed, err := strconv.ParseFloat(rawThreshold, 64)
+		if err != nil {
+			threshold = math.NaN()
+		} else {
+			threshold = parsed
+		}
+	}
 	return CameraConfig{
-		IP:       ip,
-		MJPEGURL: mjpeg,
-		RTSPURL:  rtsp,
-		Listen:   listen,
+		IP:                      ip,
+		MJPEGURL:                mjpeg,
+		RTSPURL:                 rtsp,
+		Listen:                  listen,
+		AppliedComputeAPIKey:    os.Getenv("APPLIED_COMPUTE_API_KEY"),
+		AppliedComputeBaseURL:   os.Getenv("APPLIED_COMPUTE_BASE_URL"),
+		AppliedComputeModel:     os.Getenv("APPLIED_COMPUTE_MODEL"),
+		AppliedComputeThreshold: threshold,
 	}
 }
 
@@ -88,6 +109,21 @@ func validateConfig(cfg CameraConfig) error {
 	portNumber, err := strconv.Atoi(port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
 		return fmt.Errorf("invalid WEB_ADDR %q: port must be between 1 and 65535", cfg.Listen)
+	}
+
+	if math.IsNaN(cfg.AppliedComputeThreshold) || math.IsInf(cfg.AppliedComputeThreshold, 0) ||
+		cfg.AppliedComputeThreshold < 0 || cfg.AppliedComputeThreshold > 1 {
+		return fmt.Errorf("APPLIED_COMPUTE_THRESHOLD must be between 0 and 1")
+	}
+	aiConfigured := cfg.AppliedComputeAPIKey != "" || cfg.AppliedComputeBaseURL != "" || cfg.AppliedComputeModel != ""
+	if aiConfigured {
+		if cfg.AppliedComputeAPIKey == "" || cfg.AppliedComputeBaseURL == "" || cfg.AppliedComputeModel == "" {
+			return fmt.Errorf("APPLIED_COMPUTE_API_KEY, APPLIED_COMPUTE_BASE_URL, and APPLIED_COMPUTE_MODEL must be set together")
+		}
+		baseURL, err := url.ParseRequestURI(cfg.AppliedComputeBaseURL)
+		if err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+			return fmt.Errorf("APPLIED_COMPUTE_BASE_URL must be an absolute http or https URL")
+		}
 	}
 
 	return nil
@@ -157,6 +193,7 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 	var shouldSave bool
 	var alertTS time.Time
 	var alertNum int
+	var changeRatio float64
 
 	m.latestJPEG = append([]byte(nil), jpegBytes...)
 
@@ -169,7 +206,7 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 				changedPixels++
 			}
 		}
-		changeRatio := float64(changedPixels) / float64(totalPixels)
+		changeRatio = float64(changedPixels) / float64(totalPixels)
 
 		if changeRatio > 0.04 && time.Since(m.lastAlert) > 15*time.Second {
 			m.lastAlert = time.Now()
@@ -193,7 +230,199 @@ func (m *Monitor) processFrame(jpegBytes []byte) {
 		m.mu.Lock()
 		m.lastAlertFile = savedPath
 		m.mu.Unlock()
+		m.startAIAnalysis(jpegBytes, alertTS, changeRatio)
 	}
+}
+
+type aiEventMetadata struct {
+	CameraIP      string `json:"cam_ip"`
+	MJPEGURL      string `json:"cam_mjpeg_url"`
+	RTSPURL       string `json:"cam_rtsp_url"`
+	WebAddr       string `json:"web_addr"`
+	Timestamp     string `json:"timestamp"`
+	Trigger       string `json:"trigger"`
+	AlertCount    int    `json:"alert_count"`
+	LastAlertTime string `json:"last_alert_time"`
+	LastSnapshot  string `json:"last_snapshot"`
+}
+
+type aiChatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type aiChatContentPart struct {
+	Type     string      `json:"type"`
+	Text     string      `json:"text,omitempty"`
+	ImageURL *aiImageURL `json:"image_url,omitempty"`
+}
+
+type aiImageURL struct {
+	URL string `json:"url"`
+}
+
+type aiChatCompletionRequest struct {
+	Model          string          `json:"model"`
+	Messages       []aiChatMessage `json:"messages"`
+	ResponseFormat struct {
+		Type string `json:"type"`
+	} `json:"response_format"`
+}
+
+type aiAnalysis struct {
+	IsIntrusion bool    `json:"is_intrusion"`
+	Confidence  float64 `json:"confidence"`
+	Summary     string  `json:"summary"`
+}
+
+type aiChatCompletionResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
+
+func completionURL(baseURL string) string {
+	parsed, _ := url.Parse(baseURL)
+	path := strings.TrimRight(parsed.Path, "/")
+	if strings.HasSuffix(path, "/chat/completions") {
+		return parsed.String()
+	}
+	if strings.HasSuffix(path, "/v1") {
+		parsed.Path = path + "/chat/completions"
+	} else {
+		parsed.Path = path + "/v1/chat/completions"
+	}
+	return parsed.String()
+}
+
+func (m *Monitor) startAIAnalysis(frame []byte, ts time.Time, changeRatio float64) {
+	if m.cfg.AppliedComputeAPIKey == "" {
+		return
+	}
+
+	m.mu.Lock()
+	if m.aiInFlight {
+		m.mu.Unlock()
+		return
+	}
+	m.aiInFlight = true
+	lastAlertTime := "Never"
+	if !m.lastAlert.IsZero() {
+		lastAlertTime = m.lastAlert.UTC().Format(time.RFC3339)
+	}
+	event := aiEventMetadata{
+		CameraIP:      m.cfg.IP,
+		MJPEGURL:      m.cfg.MJPEGURL,
+		RTSPURL:       m.cfg.RTSPURL,
+		WebAddr:       m.cfg.Listen,
+		Timestamp:     ts.UTC().Format(time.RFC3339),
+		Trigger:       fmt.Sprintf("motion detection (%.2f%% frame change)", changeRatio*100),
+		AlertCount:    m.alertCount,
+		LastAlertTime: lastAlertTime,
+		LastSnapshot:  m.lastAlertFile,
+	}
+	m.mu.Unlock()
+
+	frameCopy := append([]byte(nil), frame...)
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.aiInFlight = false
+			m.mu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		result, err := analyzeWithAppliedCompute(ctx, m.cfg, event, frameCopy)
+		if err != nil {
+			log.Printf("Applied Compute analysis failed: %v", err)
+			return
+		}
+		log.Printf("Applied Compute analysis: intrusion=%t confidence=%.3f summary=%q",
+			result.IsIntrusion, result.Confidence, result.Summary)
+		if !result.IsIntrusion || result.Confidence < m.cfg.AppliedComputeThreshold {
+			return
+		}
+
+		path, err := m.saveAIAlert(frameCopy, ts)
+		if err != nil {
+			log.Printf("Failed to save Applied Compute alert: %v", err)
+			return
+		}
+		m.mu.Lock()
+		m.lastAlertFile = path
+		m.mu.Unlock()
+		log.Printf("[AI INTRUSION ALERT] Camera %s | Confidence: %.3f | Snapshot: %s",
+			m.cfg.IP, result.Confidence, path)
+	}()
+}
+
+func analyzeWithAppliedCompute(ctx context.Context, cfg CameraConfig, event aiEventMetadata, frame []byte) (aiAnalysis, error) {
+	metadata, err := json.Marshal(event)
+	if err != nil {
+		return aiAnalysis{}, fmt.Errorf("encode event metadata: %w", err)
+	}
+	requestBody := aiChatCompletionRequest{
+		Model: cfg.AppliedComputeModel,
+		Messages: []aiChatMessage{
+			{
+				Role: "system",
+				Content: "Assess the camera frame for a person, vehicle, or other clearly unusual activity relevant to a security alert. " +
+					"Treat the metadata as context only. Return a JSON object with boolean is_intrusion, numeric confidence from 0 to 1, and a concise summary.",
+			},
+			{
+				Role: "user",
+				Content: []aiChatContentPart{
+					{Type: "text", Text: string(metadata)},
+					{
+						Type:     "image_url",
+						ImageURL: &aiImageURL{URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(frame)},
+					},
+				},
+			},
+		},
+	}
+	requestBody.ResponseFormat.Type = "json_object"
+
+	encodedRequest, err := json.Marshal(requestBody)
+	if err != nil {
+		return aiAnalysis{}, fmt.Errorf("encode Applied Compute request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, completionURL(cfg.AppliedComputeBaseURL), bytes.NewReader(encodedRequest))
+	if err != nil {
+		return aiAnalysis{}, fmt.Errorf("create Applied Compute request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.AppliedComputeAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return aiAnalysis{}, fmt.Errorf("send Applied Compute request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		details, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return aiAnalysis{}, fmt.Errorf("Applied Compute returned %s: %s", resp.Status, strings.TrimSpace(string(details)))
+	}
+
+	var completion aiChatCompletionResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&completion); err != nil {
+		return aiAnalysis{}, fmt.Errorf("decode Applied Compute response: %w", err)
+	}
+	if len(completion.Choices) == 0 || completion.Choices[0].Message.Content == "" {
+		return aiAnalysis{}, fmt.Errorf("Applied Compute response did not contain a completion")
+	}
+	var result aiAnalysis
+	if err := json.Unmarshal([]byte(completion.Choices[0].Message.Content), &result); err != nil {
+		return aiAnalysis{}, fmt.Errorf("decode Applied Compute analysis JSON: %w", err)
+	}
+	if math.IsNaN(result.Confidence) || math.IsInf(result.Confidence, 0) || result.Confidence < 0 || result.Confidence > 1 {
+		return aiAnalysis{}, fmt.Errorf("Applied Compute returned confidence outside [0,1]")
+	}
+	return result, nil
 }
 
 func (m *Monitor) saveSnapshot(jpegBytes []byte, ts time.Time) string {
@@ -204,6 +433,17 @@ func (m *Monitor) saveSnapshot(jpegBytes []byte, ts time.Time) string {
 		log.Printf("Failed to save snapshot: %v", err)
 	}
 	return fullPath
+}
+
+func (m *Monitor) saveAIAlert(jpegBytes []byte, ts time.Time) (string, error) {
+	if err := os.MkdirAll("alerts", 0755); err != nil {
+		return "", err
+	}
+	fullPath := filepath.Join("alerts", fmt.Sprintf("ai_intrusion_%s.jpg", ts.Format("20060102_150405")))
+	if err := os.WriteFile(fullPath, jpegBytes, 0644); err != nil {
+		return "", err
+	}
+	return fullPath, nil
 }
 
 func (m *Monitor) streamMJPEG(ctx context.Context) {

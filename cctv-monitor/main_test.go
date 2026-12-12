@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +14,10 @@ import (
 
 func unsetCameraEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"CAM_IP", "CAM_MJPEG_URL", "CAM_RTSP_URL", "WEB_ADDR"} {
+	for _, k := range []string{
+		"CAM_IP", "CAM_MJPEG_URL", "CAM_RTSP_URL", "WEB_ADDR",
+		"APPLIED_COMPUTE_API_KEY", "APPLIED_COMPUTE_BASE_URL", "APPLIED_COMPUTE_MODEL", "APPLIED_COMPUTE_THRESHOLD",
+	} {
 		prev, existed := os.LookupEnv(k)
 		_ = os.Unsetenv(k)
 		if existed {
@@ -38,6 +44,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.Listen != ":8080" {
 		t.Fatalf("expected default Listen :8080, got %q", cfg.Listen)
+	}
+	if cfg.AppliedComputeThreshold != 0.75 {
+		t.Fatalf("expected default Applied Compute threshold 0.75, got %v", cfg.AppliedComputeThreshold)
 	}
 }
 
@@ -105,6 +114,122 @@ func TestValidateConfigRejectsInvalidValues(t *testing.T) {
 				t.Fatal("expected invalid config error")
 			}
 		})
+	}
+}
+
+func TestLoadConfigAppliedComputeOverrides(t *testing.T) {
+	t.Setenv("APPLIED_COMPUTE_API_KEY", "test-token")
+	t.Setenv("APPLIED_COMPUTE_BASE_URL", "https://inference.example/v1")
+	t.Setenv("APPLIED_COMPUTE_MODEL", "vision-model")
+	t.Setenv("APPLIED_COMPUTE_THRESHOLD", "0.82")
+
+	cfg := loadConfig()
+
+	if cfg.AppliedComputeAPIKey != "test-token" || cfg.AppliedComputeBaseURL != "https://inference.example/v1" ||
+		cfg.AppliedComputeModel != "vision-model" || cfg.AppliedComputeThreshold != 0.82 {
+		t.Fatalf("unexpected Applied Compute configuration: %+v", cfg)
+	}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected valid Applied Compute configuration, got %v", err)
+	}
+}
+
+func TestValidateConfigRejectsIncompleteAppliedComputeConfig(t *testing.T) {
+	cfg := CameraConfig{
+		MJPEGURL:              "http://camera/mjpeg",
+		RTSPURL:               "rtsp://camera/stream",
+		Listen:                ":8080",
+		AppliedComputeAPIKey:  "test-token",
+		AppliedComputeBaseURL: "https://inference.example/v1",
+	}
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("expected incomplete Applied Compute configuration error")
+	}
+}
+
+func TestAnalyzeWithAppliedComputeSendsOpenAICompatibleRequest(t *testing.T) {
+	var requestPath string
+	var authorization string
+	var model string
+	var content []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath = r.URL.Path
+		authorization = r.Header.Get("Authorization")
+		var payload struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		model = payload.Model
+		if len(payload.Messages) != 2 {
+			t.Errorf("expected 2 messages, got %d", len(payload.Messages))
+		} else if err := json.Unmarshal(payload.Messages[1].Content, &content); err != nil {
+			t.Errorf("decode user content: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"is_intrusion\":true,\"confidence\":0.91,\"summary\":\"Person near entrance\"}"}}]}`))
+	}))
+	defer server.Close()
+
+	frame := []byte{0xff, 0xd8, 0x01, 0xff, 0xd9}
+	result, err := analyzeWithAppliedCompute(context.Background(), CameraConfig{
+		AppliedComputeAPIKey:  "test-token",
+		AppliedComputeBaseURL: server.URL + "/v1",
+		AppliedComputeModel:   "vision-model",
+	}, aiEventMetadata{
+		CameraIP:  "192.168.1.50",
+		MJPEGURL:  "http://camera/mjpeg",
+		Timestamp: "2026-12-12T21:15:00Z",
+		Trigger:   "motion detection",
+	}, frame)
+	if err != nil {
+		t.Fatalf("analyzeWithAppliedCompute returned error: %v", err)
+	}
+	if requestPath != "/v1/chat/completions" {
+		t.Fatalf("expected OpenAI-compatible endpoint path, got %q", requestPath)
+	}
+	if authorization != "Bearer test-token" {
+		t.Fatalf("unexpected authorization header %q", authorization)
+	}
+	if model != "vision-model" {
+		t.Fatalf("expected model vision-model, got %q", model)
+	}
+	if !result.IsIntrusion || result.Confidence != 0.91 || result.Summary != "Person near entrance" {
+		t.Fatalf("unexpected analysis result: %+v", result)
+	}
+	if len(content) != 2 || content[0].Type != "text" || !bytes.Contains([]byte(content[0].Text), []byte(`"cam_ip":"192.168.1.50"`)) {
+		t.Fatalf("expected camera metadata in user content, got %+v", content)
+	}
+	if content[1].Type != "image_url" || content[1].ImageURL.URL != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(frame) {
+		t.Fatalf("expected JPEG data URL in user content, got %+v", content[1])
+	}
+}
+
+func TestAnalyzeWithAppliedComputeRejectsOutOfRangeConfidence(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"is_intrusion\":true,\"confidence\":1.2,\"summary\":\"invalid\"}"}}]}`))
+	}))
+	defer server.Close()
+
+	_, err := analyzeWithAppliedCompute(context.Background(), CameraConfig{
+		AppliedComputeAPIKey:  "test-token",
+		AppliedComputeBaseURL: server.URL,
+		AppliedComputeModel:   "vision-model",
+	}, aiEventMetadata{}, []byte("frame"))
+	if err == nil {
+		t.Fatal("expected out-of-range confidence error")
 	}
 }
 
