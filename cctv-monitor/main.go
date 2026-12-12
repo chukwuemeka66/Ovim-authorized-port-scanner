@@ -160,8 +160,12 @@ func validateConfig(cfg CameraConfig) error {
 			return fmt.Errorf("SPLUNK_SOURCE and SPLUNK_SOURCETYPE must not be empty")
 		}
 		if cfg.SplunkInsecureSkipVerify != "" {
-			if _, err := strconv.ParseBool(cfg.SplunkInsecureSkipVerify); err != nil {
+			skipVerify, err := strconv.ParseBool(cfg.SplunkInsecureSkipVerify)
+			if err != nil {
 				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must be a boolean")
+			}
+			if skipVerify {
+				return fmt.Errorf("SPLUNK_INSECURE_SKIP_VERIFY must not be enabled: Splunk TLS certificates must be verified")
 			}
 		}
 	}
