@@ -1,12 +1,19 @@
 services:
+  mockcam:
+    build:
+      context: ./mockcam
+    restart: unless-stopped
+
   cctv-monitor:
     build: .
     container_name: cctv-monitor
+    depends_on:
+      - mockcam
     env_file:
       - .env
     environment:
-      CAM_IP: host.docker.internal
-      CAM_MJPEG_URL: http://host.docker.internal:8080/mjpeg
+      CAM_IP: mockcam
+      CAM_MJPEG_URL: http://mockcam:9080/mjpeg
       SPLUNK_HEC_URL: ${SPLUNK_HEC_URL:-}
       SPLUNK_HEC_TOKEN: ${SPLUNK_HEC_TOKEN:-}
       SPLUNK_INDEX: ${SPLUNK_INDEX:-}
@@ -18,5 +25,3 @@ services:
     volumes:
       - ./alerts:/app/alerts
     restart: unless-stopped
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
