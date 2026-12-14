@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
 
   cctv-monitor:
+    image: boniface66/cctv-monitor:latest
     build: .
     container_name: cctv-monitor
     depends_on:
