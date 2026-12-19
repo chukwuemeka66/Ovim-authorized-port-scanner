@@ -1,19 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const xbowAPIVersion = "2026-08-01"
 const xbowVersion = xbowAPIVersion
 const maxXBOWResponseBytes = 5 << 20
+
+var xbowLogMu sync.Mutex
 
 type XBOWClient struct {
 	APIKey  string
@@ -58,6 +63,14 @@ func NewXBOWClient(apiKey string) *XBOWClient {
 
 // FetchAndLogFindings retrieves findings for one asset and appends them as JSONL.
 func (x *XBOWClient) FetchAndLogFindings(assetID string) ([]Finding, error) {
+	return x.FetchAndLogFindingsContext(context.Background(), assetID)
+}
+
+// FetchAndLogFindingsContext retrieves findings for one asset and appends them as JSONL.
+func (x *XBOWClient) FetchAndLogFindingsContext(ctx context.Context, assetID string) ([]Finding, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("XBOW request context is required")
+	}
 	if strings.TrimSpace(x.APIKey) == "" {
 		return nil, fmt.Errorf("XBOW API key is required")
 	}
@@ -78,7 +91,7 @@ func (x *XBOWClient) FetchAndLogFindings(assetID string) ([]Finding, error) {
 	}
 
 	endpoint := strings.TrimRight(x.BaseURL, "/") + "/assets/" + url.PathEscape(assetID) + "/findings"
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create XBOW findings request: %w", err)
 	}
@@ -112,6 +125,16 @@ func (x *XBOWClient) FetchAndLogFindings(assetID string) ([]Finding, error) {
 		return nil, fmt.Errorf("decode XBOW findings response: expected a JSON array")
 	}
 
+	if strings.TrimSpace(x.LogPath) == "" {
+		return findings, fmt.Errorf("XBOW security event log path is not configured")
+	}
+
+	xbowLogMu.Lock()
+	defer xbowLogMu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(x.LogPath), 0755); err != nil {
+		return findings, fmt.Errorf("create security event log directory: %w", err)
+	}
 	file, err := os.OpenFile(x.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return findings, fmt.Errorf("open security event log: %w", err)

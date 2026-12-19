@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,17 +75,98 @@ func TestFetchAndLogFindingsRejectsInvalidAssetID(t *testing.T) {
 }
 
 func TestFetchAndLogFindingsReportsHTTPError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, http.StatusText(status), status)
+			}))
+			defer server.Close()
+
+			client := NewXBOWClient(strings.Join([]string{"test", "key"}, "-"))
+			client.BaseURL = server.URL
+			client.Client = server.Client()
+			client.LogPath = filepath.Join(t.TempDir(), "security_events.log")
+
+			if _, err := client.FetchAndLogFindings("test-asset"); err == nil {
+				t.Fatal("FetchAndLogFindings() error = nil, want HTTP status error")
+			}
+		})
+	}
+}
+
+func TestFetchAndLogFindingsContextCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
 	}))
 	defer server.Close()
 
-	client := NewXBOWClient(strings.Join([]string{"test", "key"}, "-"))
+	client := NewXBOWClient("test-key")
+	client.BaseURL = server.URL
+	client.Client = server.Client()
+	client.LogPath = filepath.Join(t.TempDir(), "security_events.log")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.FetchAndLogFindingsContext(ctx, "test-asset"); err == nil {
+		t.Fatal("FetchAndLogFindingsContext() error = nil, want canceled context error")
+	}
+}
+
+func TestFetchAndLogFindingsRejectsMalformedJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{`))
+	}))
+	defer server.Close()
+
+	client := NewXBOWClient("test-key")
 	client.BaseURL = server.URL
 	client.Client = server.Client()
 	client.LogPath = filepath.Join(t.TempDir(), "security_events.log")
 
 	if _, err := client.FetchAndLogFindings("test-asset"); err == nil {
-		t.Fatal("FetchAndLogFindings() error = nil, want HTTP status error")
+		t.Fatal("FetchAndLogFindings() error = nil, want malformed JSON error")
+	}
+}
+
+func TestFetchAndLogFindingsRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxXBOWResponseBytes+1)))
+	}))
+	defer server.Close()
+
+	client := NewXBOWClient("test-key")
+	client.BaseURL = server.URL
+	client.Client = server.Client()
+	client.LogPath = filepath.Join(t.TempDir(), "security_events.log")
+
+	if _, err := client.FetchAndLogFindings("test-asset"); err == nil {
+		t.Fatal("FetchAndLogFindings() error = nil, want oversized response error")
+	}
+}
+
+func TestFetchAndLogFindingsAppendsJSONLAndCreatesParentDirectory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":"finding-1"}]`))
+	}))
+	defer server.Close()
+
+	client := NewXBOWClient("test-key")
+	client.BaseURL = server.URL
+	client.Client = server.Client()
+	client.LogPath = filepath.Join(t.TempDir(), "nested", "security_events.log")
+
+	if _, err := client.FetchAndLogFindings("test-asset"); err != nil {
+		t.Fatalf("first FetchAndLogFindings() error = %v", err)
+	}
+	if _, err := client.FetchAndLogFindings("test-asset"); err != nil {
+		t.Fatalf("second FetchAndLogFindings() error = %v", err)
+	}
+
+	logData, err := os.ReadFile(client.LogPath)
+	if err != nil {
+		t.Fatalf("read JSONL log: %v", err)
+	}
+	if got := strings.Count(string(logData), "\n"); got != 2 {
+		t.Fatalf("JSONL line count = %d, want 2; log = %q", got, logData)
 	}
 }
