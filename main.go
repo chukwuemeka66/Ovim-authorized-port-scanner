@@ -357,6 +357,46 @@ func shipNodeZeroAttackPathsToDestinations(paths []DetailedAttackPath) error {
 	return errors.Join(splunkErr, xdrErr)
 }
 
+func xbowFindingSecurityEvents(findings []Finding) []SecurityEvent {
+	events := make([]SecurityEvent, 0, len(findings))
+	for _, finding := range findings {
+		events = append(events, SecurityEvent{
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			EventType: "XBOW_FINDING",
+			Status:    "DETECTED",
+			Source:    "XBOW",
+			EventID:   finding.ID,
+			Severity:  finding.Severity,
+			Details: fmt.Sprintf("name=%q cve=%q cwe=%q description=%q",
+				finding.Name, finding.CVE, finding.CWE, finding.Description),
+		})
+	}
+	return events
+}
+
+func shipXBOWFindingsToDestinations(findings []Finding, logPath string) error {
+	splunkURL := strings.TrimSpace(os.Getenv("SPLUNK_HEC_URL"))
+	splunkToken := strings.TrimSpace(os.Getenv("SPLUNK_HEC_TOKEN"))
+
+	var splunkErr error
+	switch {
+	case splunkURL == "" && splunkToken == "":
+	case splunkURL == "" || splunkToken == "":
+		splunkErr = fmt.Errorf("SPLUNK_HEC_URL and SPLUNK_HEC_TOKEN must both be set")
+	default:
+		splunkErr = ShipLogFileToSplunk(logPath, splunkURL, splunkToken)
+	}
+	if splunkErr != nil {
+		splunkErr = fmt.Errorf("Splunk HEC: %w", splunkErr)
+	}
+
+	xdrErr := forwardEventsToConfiguredXDR(xbowFindingSecurityEvents(findings))
+	if xdrErr != nil {
+		xdrErr = fmt.Errorf("XDR: %w", xdrErr)
+	}
+	return errors.Join(splunkErr, xdrErr)
+}
+
 func main() {
 	config, err := loadConfig(os.Args[1:], os.Getenv)
 	if err != nil {
@@ -375,6 +415,9 @@ func main() {
 		findings, err := client.FetchAndLogFindings(config.xbowAssetID)
 		if err != nil {
 			log.Fatalf("[-] Failed to fetch XBOW findings: %v", err)
+		}
+		if err := shipXBOWFindingsToDestinations(findings, client.LogPath); err != nil {
+			log.Fatalf("[-] Failed to ship XBOW findings: %v", err)
 		}
 		log.Printf("[+] Logged %d XBOW findings for asset %s", len(findings), config.xbowAssetID)
 		return

@@ -572,11 +572,43 @@ func TestMainSubprocessModes(t *testing.T) {
 		}))
 		defer server.Close()
 
+		var splunkEvent map[string]json.RawMessage
+		splunkServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/services/collector" {
+				t.Errorf("Splunk path = %q, want /services/collector", r.URL.Path)
+			}
+			var payload SplunkHECPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode XBOW Splunk payload: %v", err)
+			}
+			if err := json.Unmarshal(payload.Event, &splunkEvent); err != nil {
+				t.Errorf("decode XBOW Splunk event: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer splunkServer.Close()
+
+		var xdrEvent SecurityEvent
+		xdrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Bearer xdr-test-key" {
+				t.Errorf("XDR Authorization = %q, want bearer token", got)
+			}
+			if err := json.NewDecoder(r.Body).Decode(&xdrEvent); err != nil {
+				t.Errorf("decode XBOW XDR event: %v", err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer xdrServer.Close()
+
 		workDir := t.TempDir()
 		output, err := runMainBinary(binary, workDir, map[string]string{
-			"XBOW_API_URL":  server.URL + "/api/v1",
-			"XBOW_API_KEY":  "xbow-test-key",
-			"XBOW_ASSET_ID": "test-asset",
+			"XBOW_API_URL":     server.URL + "/api/v1",
+			"XBOW_API_KEY":     "xbow-test-key",
+			"XBOW_ASSET_ID":    "test-asset",
+			"SPLUNK_HEC_URL":   splunkServer.URL,
+			"SPLUNK_HEC_TOKEN": "splunk-test-token",
+			"XDR_ENDPOINT_URL": xdrServer.URL,
+			"XDR_API_KEY":      "xdr-test-key",
 		}, "-xbow-findings")
 		if err != nil {
 			t.Fatalf("XBOW command failed: %v\n%s", err, output)
@@ -587,6 +619,12 @@ func TestMainSubprocessModes(t *testing.T) {
 		}
 		if !strings.Contains(string(logData), `"event_id":"finding-1"`) {
 			t.Errorf("XBOW output does not contain mocked finding: %s", logData)
+		}
+		if string(splunkEvent["event_id"]) != `"finding-1"` {
+			t.Errorf("Splunk XBOW event = %s, want finding-1", splunkEvent["event_id"])
+		}
+		if xdrEvent.EventType != "XBOW_FINDING" || xdrEvent.EventID != "finding-1" {
+			t.Errorf("XDR XBOW event = %+v, want finding-1", xdrEvent)
 		}
 	})
 
