@@ -12,7 +12,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/cctv-monitor .
 
 # Stage 2: Minimal runtime image
-FROM alpine:3.20
+FROM alpine:3.25
 
 # Install CA certificates & timezone data for accurate alert timestamps
 RUN apk add --no-cache ca-certificates tzdata

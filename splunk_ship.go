@@ -147,6 +147,11 @@ func splunkHECEndpoint(rawURL string) (string, error) {
 
 // ShipLogFileToSplunk sends each JSON object in a JSONL file to Splunk HEC.
 func ShipLogFileToSplunk(logPath, hecURL, hecToken string) error {
+	endpoint, err := splunkHECEndpoint(hecURL)
+	if err != nil {
+		return err
+	}
+
 	file, err := os.Open(logPath)
 	if err != nil {
 		return fmt.Errorf("open security event log: %w", err)
@@ -177,7 +182,7 @@ func ShipLogFileToSplunk(logPath, hecURL, hecToken string) error {
 			SourceType: "xbow:findings:json",
 			Event:      append(json.RawMessage(nil), line...),
 		}
-		if err := postToSplunkHEC(context.Background(), client, hecURL, hecToken, payload); err != nil {
+		if err := postToSplunkHEC(context.Background(), client, endpoint, hecToken, payload); err != nil {
 			return fmt.Errorf("ship security event on line %d: %w", lineNumber, err)
 		}
 	}

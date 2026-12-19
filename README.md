@@ -77,6 +77,30 @@ NodeZero API endpoints must use HTTPS. HTTP is accepted only for local tests
 using `localhost` or `127.0.0.1`. Endpoint URLs must not contain embedded
 credentials, query strings, or fragments.
 
+## XBOW findings
+
+Set `XBOW_API_KEY` and `XBOW_ASSET_ID`, then run:
+
+```powershell
+go run . -xbow-findings
+```
+
+`XBOW_API_URL` defaults to `https://api.xbow.com/api/v1`. The command writes
+one JSON object per line to `security_events.log`. If `SPLUNK_HEC_URL` and
+`SPLUNK_HEC_TOKEN` are both set, it also ships that log to Splunk. If
+`XDR_ENDPOINT_URL` and `XDR_API_KEY` are both set, it forwards each finding to
+XDR. The existing `FetchAndLogFindings` method remains available; new callers
+can use `FetchAndLogFindingsContext` for cancellation and deadlines.
+
+The repository includes a `go.work` that uses both the root module and the
+nested `cctv-monitor` module. To run the XBOW collector in the cctv-monitor
+Docker Compose stack, configure the XBOW variables in `cctv-monitor/.env` and
+start the optional profile:
+
+```powershell
+docker compose --profile xbow up --build authorized-port-scanner
+```
+
 ## Splunk HEC configuration
 
 Set these variables to ship NodeZero attack-path metadata to Splunk:

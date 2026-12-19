@@ -1,0 +1,8 @@
+.git
+.gitignore
+.env
+*.exe
+*.log
+coverage*
+alerts/
+cctv-monitor/

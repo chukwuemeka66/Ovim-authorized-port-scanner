@@ -1,4 +1,25 @@
 services:
+  authorized-port-scanner:
+    profiles:
+      - xbow
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["-xbow-findings"]
+    env_file:
+      - .env
+    environment:
+      XBOW_API_URL: ${XBOW_API_URL:-https://api.xbow.com/api/v1}
+      XBOW_API_KEY: ${XBOW_API_KEY:-}
+      XBOW_ASSET_ID: ${XBOW_ASSET_ID:-}
+      SPLUNK_HEC_URL: ${SPLUNK_HEC_URL:-}
+      SPLUNK_HEC_TOKEN: ${SPLUNK_HEC_TOKEN:-}
+      XDR_ENDPOINT_URL: ${XDR_ENDPOINT_URL:-}
+      XDR_API_KEY: ${XDR_API_KEY:-}
+    volumes:
+      - ./security_events.log:/app/security_events.log
+    restart: "no"
+
   mockcam:
     build:
       context: ./mockcam
