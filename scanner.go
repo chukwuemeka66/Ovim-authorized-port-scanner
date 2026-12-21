@@ -50,10 +50,10 @@ func runPortScan(targetHost string, startPort, endPort int, workerCount int, out
 
 	for workerID := 1; workerID <= workerCount; workerID++ {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
-			scanPortWorker(id, ports, results, targetHost)
-		}(workerID)
+			scanPortWorkerWithDialer(ports, results, targetHost, dial)
+		}()
 	}
 
 	go func() {
