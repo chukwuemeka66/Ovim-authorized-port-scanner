@@ -12,11 +12,6 @@ import (
 
 type portDialer func(network, address string, timeout time.Duration) (net.Conn, error)
 
-// worker picks ports from the jobs channel and tests connectivity.
-func scanPortWorker(_ int, ports <-chan int, results chan<- string, targetHost string) {
-	scanPortWorkerWithDialer(ports, results, targetHost, net.DialTimeout)
-}
-
 func scanPortWorkerWithDialer(ports <-chan int, results chan<- string, targetHost string, dial portDialer) {
 	for port := range ports {
 		address := net.JoinHostPort(targetHost, strconv.Itoa(port))
